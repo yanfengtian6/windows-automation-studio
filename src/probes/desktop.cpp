@@ -421,24 +421,22 @@ void hangScenario(HWND window) {
     expectText(control(window, mock::state), L"Responsive");
 }
 
-void guardInput(const Fixture& fixture, HWND focused = nullptr) {
+bool inputReady(const Fixture& fixture, HWND focused = nullptr) {
     DWORD pid = 0;
     const DWORD thread = GetWindowThreadProcessId(fixture.window, &pid);
-    check(pid == fixture.pid() && GetForegroundWindow() == fixture.window && IsWindowEnabled(fixture.window),
-          "input blocked: fixture is no longer the active window");
+    if (pid != fixture.pid() || GetForegroundWindow() != fixture.window || !IsWindowEnabled(fixture.window))
+        return false;
     GUITHREADINFO info{};
     info.cbSize = sizeof(info);
-    win(GetGUIThreadInfo(thread, &info) != FALSE, "GetGUIThreadInfo");
-    check(info.hwndActive == fixture.window && info.hwndFocus
+    return GetGUIThreadInfo(thread, &info) && info.hwndActive == fixture.window && info.hwndFocus
           && GetAncestor(info.hwndFocus, GA_ROOT) == fixture.window
           && (!focused || info.hwndFocus == focused)
           && (!info.hwndCapture || GetAncestor(info.hwndCapture, GA_ROOT) == fixture.window)
-          && !(info.flags & static_cast<DWORD>(GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE)),
-          "input blocked: fixture focus, capture or menu state changed");
+          && !(info.flags & static_cast<DWORD>(GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE));
 }
 
 void dispatch(const Fixture& fixture, INPUT* inputs, UINT length, HWND focused = nullptr) {
-    guardInput(fixture, focused);
+    check(inputReady(fixture, focused), "input blocked: fixture foreground, focus, capture or menu state changed");
     win(SendInput(length, inputs, sizeof(INPUT)) == length, "SendInput (incomplete dispatch)");
 }
 
@@ -553,8 +551,9 @@ void inputScenario(const Fixture& fixture, std::wstring_view test) {
         if (!placed) throw Skip("no monitor at 150% scaling (144 DPI)");
     }
     SetForegroundWindow(window);
-    if (!poll(1200, [&] { return GetForegroundWindow() == window; }))
-        throw Skip("Windows did not grant foreground to the mock target");
+    // Win32 can expose the foreground HWND before the owning GUI thread receives focus.
+    if (!poll(1500, [&] { return inputReady(fixture); }))
+        throw Skip("mock target did not obtain foreground and focus before input");
     for (auto pressed : {VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_RBUTTON}) {
         if (GetAsyncKeyState(pressed) & 0x8000) throw Skip("mouse button or modifier already held");
     }
