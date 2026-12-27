@@ -631,8 +631,10 @@ Json Automation::checkStep(const Json& step) {
     const auto element = locate(*rule);
     const auto& action = step.at("action").string();
     if (action == "GetValue" || action == "ReadProperty") {
-        const auto port = runStep(step, [] { throw Error("Protocol", "inspection must not request permission"); });
-        return port.at("detail");
+        const auto result = runStep(step, [] { throw Error("Protocol", "inspection must not request permission"); });
+        const auto& detail = result.at("detail");
+        if (const auto code = detail.find("code")) throw Error(code->string(), detail.at("message").string());
+        return detail;
     }
     auto path = trail(element);
     const auto& node = path.items().back();

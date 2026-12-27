@@ -144,15 +144,21 @@ void Journal::recover() {
             version(record);
             require(taskPath(record.at("id").string(), false) == path, "Storage", "invalid task snapshot identity");
             if (!terminal(record.at("status").string())) {
+                const auto state = record.at("status").string();
+                const bool neverStarted = (state == "Queued" || state == "WaitingForWindow" || state == "Cancelling") &&
+                    !record.find("job") && !record.find("workerPid") && record.at("intents").items().empty() &&
+                    record.at("actions").items().empty();
                 record["status"] = "Interrupted";
-                record["resource"] = "Quarantined";
-                record["business"] = "Unknown";
+                record["resource"] = neverStarted ? "Available" : "Quarantined";
+                record["business"] = neverStarted ? "NotApplicable" : "Unknown";
                 record["recovered"] = utc();
-                record["reason"] = "Agent restarted before completion and resource verification";
-                record["cleanupConfirmed"] = false;
-                record["inputReleased"] = false;
+                record["code"] = "AgentRestarted";
+                record["reason"] = neverStarted ? "Agent restarted before Worker creation" :
+                    "Agent restarted before completion and resource verification";
+                record["cleanupConfirmed"] = neverStarted;
+                record["inputReleased"] = neverStarted;
                 if (record.at("verification").at("status") == Json("Pending"))
-                    record["verification"]["status"] = "Unknown";
+                    record["verification"]["status"] = neverStarted ? "NotRequired" : "Unknown";
                 persist(record);
             }
             if (record.at("resource") == Json("Quarantined")) hold(record);

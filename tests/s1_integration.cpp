@@ -744,6 +744,19 @@ void workflowChain(Fixture& test) {
     std::puts("typed inputs, saved project, delayed transition, output references, snapshot and target restart verified");
 }
 
+struct DialogSearch { HWND owner; HWND found = nullptr; };
+
+BOOL CALLBACK findDialog(HWND window, LPARAM parameter) {
+    auto& target = *reinterpret_cast<DialogSearch*>(parameter);
+    wchar_t name[30]{};
+    if (GetWindow(window, GW_OWNER) == target.owner && IsWindowVisible(window) &&
+        GetClassNameW(window, name, ARRAYSIZE(name)) && std::wstring_view(name) == L"#32770") {
+        target.found = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 void workflowFailures(Fixture& test) {
     auto source = mockProject();
     auto altered = source;
@@ -754,6 +767,12 @@ void workflowFailures(Fixture& test) {
     check(missing.at("status") == Json("Failed") && missing.at("code") == Json("WaitTimeout") &&
           missing.at("actions").items().size() == 2 && missing.at("intents").items().empty(),
           "missing element did not stop subsequent steps");
+    projectFlow(altered)["steps"].items().at(1) = Json::object({{"id", "retry-read"}, {"action", "FindElement"},
+        {"element", "frequency"}, {"retries", 2}});
+    test.rpc("submit-workflow", workflowArgs("workflow-retry-read", altered, 15));
+    const auto retried = test.await("workflow-retry-read");
+    check(retried.at("code") == Json("NoMatch") && retried.at("actions").items().back().at("attempts") == Json(3) &&
+          retried.at("intents").items().empty(), "read retry did not stop at the configured limit");
     altered = source;
     altered["elements"]["frequency"] = locator(Json::object({{"name", "Duplicate"}}));
     test.rpc("submit-workflow", workflowArgs("workflow-ambiguous", altered, 15));
@@ -766,6 +785,33 @@ void workflowFailures(Fixture& test) {
         test.expectedError("Ambiguous", [&] { test.rpc("submit-workflow", workflowArgs("ambiguous-window", source, 15)); });
         check(second.clean(), "second synthetic target did not exit");
     }
+    win(PostMessageW(test.mockWindow, WM_COMMAND, MAKEWPARAM(mock::dialog, BN_CLICKED), 0) != FALSE,
+        "show synthetic modal dialog");
+    DialogSearch modal{test.mockWindow};
+    check(poll(2200, [&] {
+        EnumWindows(findDialog, reinterpret_cast<LPARAM>(&modal));
+        return modal.found && !IsWindowEnabled(test.mockWindow);
+    }), "synthetic modal dialog did not block its parent");
+    test.rpc("submit-workflow", workflowArgs("workflow-modal", source, 15));
+    const auto blocked = test.await("workflow-modal");
+    check(blocked.at("status") == Json("Failed") && blocked.at("intents").items().empty() &&
+          text(GetDlgItem(test.mockWindow, mock::applied)) == mock::initialParameter,
+          "workflow dispatched an action behind a modal dialog");
+    win(PostMessageW(modal.found, WM_COMMAND, IDCANCEL, 0) != FALSE, "close synthetic modal dialog");
+    check(poll(2200, [&] { return !IsWindow(modal.found) && IsWindowEnabled(test.mockWindow); }), "modal did not close");
+
+    test.launchStudio();
+    focusStudio(test.studio);
+    auto focusPlan = source;
+    projectFlow(focusPlan)["steps"] = Json::array({Json::object({{"id", "save"}, {"action", "Shortcut"}, {"value", "Save"}})});
+    projectFlow(focusPlan)["outputs"] = Json::array();
+    test.rpc("submit-workflow", workflowArgs("workflow-focus", focusPlan, 15));
+    const auto denied = test.await("workflow-focus");
+    check(denied.at("code") == Json("Focus") && denied.at("intents").items().empty(),
+          "workflow dispatched keyboard input to a different foreground window");
+    test.terminate(*test.studioProcess);
+    test.studioProcess.reset();
+
     projectFlow(source)["steps"].items().front()["waitMs"] = 650;
     test.terminate(*test.mockProcess);
     test.mockProcess.reset();
@@ -775,6 +821,17 @@ void workflowFailures(Fixture& test) {
     test.rpc("submit-workflow", workflowArgs("workflow-cancel", source, 15));
     test.rpc("cancel", Json::object({{"id", "workflow-cancel"}}));
     check(test.await("workflow-cancel").at("status") == Json("Cancelled"), "waiting workflow ignored cancellation");
+    const auto queued = workflowArgs("workflow-agent-exit-before-worker", mockProject(), 16);
+    test.rpc("submit-workflow", queued);
+    check(poll(1500, [&] { return test.status("workflow-agent-exit-before-worker").at("status") ==
+                                 Json("WaitingForWindow"); }), "workflow did not reach its initial window wait");
+    test.terminate(*test.agent);
+    test.agent.reset();
+    test.launchAgent();
+    const auto reconciled = test.status("workflow-agent-exit-before-worker");
+    check(reconciled.at("status") == Json("Interrupted") && reconciled.at("resource") == Json("Available") &&
+          reconciled.at("intents").items().empty() && !test.rpc("ping").at("quarantined").boolean() &&
+          test.rpc("submit-workflow", queued) == reconciled, "Agent replayed work or isolated a desktop without a Worker");
 
     test.launchMock();
     auto interrupted = mockProject();
@@ -806,20 +863,7 @@ void workflowFailures(Fixture& test) {
     test.rpc("submit-workflow", workflowArgs("workflow-recovered", mockProject(), 41));
     check(test.await("workflow-recovered").at("status") == Json("Succeeded"),
           "reviewed workflow resource did not become available");
-    std::puts("missing and duplicate controls, duplicate windows, timeout, cancellation and target loss verified");
-}
-
-struct DialogSearch { HWND owner; HWND found = nullptr; };
-
-BOOL CALLBACK findDialog(HWND window, LPARAM parameter) {
-    auto& target = *reinterpret_cast<DialogSearch*>(parameter);
-    wchar_t name[30]{};
-    if (GetWindow(window, GW_OWNER) == target.owner && IsWindowVisible(window) &&
-        GetClassNameW(window, name, ARRAYSIZE(name)) && std::wstring_view(name) == L"#32770") {
-        target.found = window;
-        return FALSE;
-    }
-    return TRUE;
+    std::puts("missing and duplicate controls, retry, modal, focus, cancellation, timeout, restart and target loss verified");
 }
 
 BOOL CALLBACK findTextField(HWND window, LPARAM parameter) {
