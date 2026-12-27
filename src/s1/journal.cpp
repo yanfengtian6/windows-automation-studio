@@ -1,0 +1,217 @@
+#include "journal.hpp"
+#include "schema.hpp"
+
+namespace s1 {
+namespace {
+using namespace s0;
+
+struct Search {
+    HANDLE handle;
+    ~Search() { if (handle != INVALID_HANDLE_VALUE) FindClose(handle); }
+};
+
+template<class Visitor>
+void visitLive(const std::wstring& directory, Visitor visit) {
+    WIN32_FIND_DATAW item{};
+    Search search{FindFirstFileW((directory + L"\\task-*.json").c_str(), &item)};
+    if (search.handle == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        win(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND, "enumerate live task snapshots");
+        return;
+    }
+    do {
+        require(!(item.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)),
+                "Storage", "invalid live task snapshot entry");
+        if (!visit(directory + L"\\" + item.cFileName)) return;
+    } while (FindNextFileW(search.handle, &item));
+    win(GetLastError() == ERROR_NO_MORE_FILES, "finish enumerating live task snapshots");
+}
+
+std::string optionalFile(const std::wstring& file) {
+    const auto info = GetFileAttributesW(file.c_str());
+    if (info == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_PATH_NOT_FOUND ||
+                                            GetLastError() == ERROR_FILE_NOT_FOUND)) return {};
+    return fileRead(file);
+}
+
+bool processGone(const Json& hold) {
+    const auto job = hold.find("job");
+    if (job && !job->string().empty()) {
+        Handle named(OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, wide(job->string()).c_str()));
+        if (named) {
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
+            if (!QueryInformationJobObject(named.get(), JobObjectBasicAccountingInformation, &info,
+                                           sizeof(info), nullptr) || info.ActiveProcesses != 0) return false;
+        } else if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+    }
+    const auto pid = hold.find("workerPid");
+    if (!pid) return job != nullptr || hold.at("cleanup").boolean();
+    Handle worker(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid->number())));
+    if (!worker) return GetLastError() == ERROR_INVALID_PARAMETER;
+    const auto stamp = hold.find("workerCreated");
+    if (stamp && processCreation(worker.get()) != stamp->number()) return true;
+    return WaitForSingleObject(worker.get(), 0) == WAIT_OBJECT_0;
+}
+} // namespace
+
+std::string utc() {
+    SYSTEMTIME now{};
+    GetSystemTime(&now);
+    char value[32]{};
+    std::snprintf(value, sizeof(value), "%04u-%02u-%02uT%02u:%02u:%02uZ",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+    return value;
+}
+
+int64_t processCreation(HANDLE process) {
+    FILETIME creation{}, end{}, kernel{}, user{};
+    win(GetProcessTimes(process, &creation, &end, &kernel, &user) != FALSE, "read process creation time");
+    return (static_cast<int64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+}
+
+Journal::Journal(std::wstring directory) : directory_(std::move(directory)) {
+    ensureDirectory(directory_);
+    ensureDirectory(directory_ + L"\\history");
+    ensureDirectory(directory_ + L"\\reviews");
+    const auto marker = optionalFile(directory_ + L"\\journal.json");
+    const auto guard = optionalFile(directory_ + L"\\isolation.json");
+    require(marker.empty() || !guard.empty(), "Storage", "isolation ledger is missing");
+    if (!marker.empty()) version(Json::parse(marker));
+    isolation_ = guard.empty() ? Json::object({{"v", 1}, {"holds", Json::array()}}) : Json::parse(guard);
+    version(isolation_);
+    isolation_.at("holds").items();
+    if (guard.empty()) storeIsolation(isolation_);
+    if (marker.empty()) writeAtomic(directory_ + L"\\journal.json", Json::object({{"v", 1}}).dump());
+}
+
+void Journal::requireProductionIdle(const std::wstring& directory) {
+    const auto marker = optionalFile(directory + L"\\journal.json");
+    const auto stored = optionalFile(directory + L"\\isolation.json");
+    require(marker.empty() || !stored.empty(), "Quarantined", "production isolation evidence is missing");
+    if (!stored.empty()) {
+        const auto gate = Json::parse(stored);
+        version(gate);
+        require(gate.at("holds").items().empty(), "Quarantined", "production desktop is isolated");
+    }
+    visitLive(directory, [](const std::wstring& path) {
+        const auto record = Json::parse(fileRead(path));
+        require(terminal(record.at("status").string()) && record.at("resource") != Json("Quarantined"),
+                "Quarantined", "production desktop has an unreconciled task");
+        return true;
+    });
+}
+
+std::wstring Journal::taskPath(const std::string& id, bool archived) const {
+    require(validId(id), "InvalidField", "invalid task identifier");
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    auto path = directory_ + (archived ? L"\\history\\task-" : L"\\task-");
+    for (const unsigned char ch : id) {
+        path += hex[ch >> 4];
+        path += hex[ch & 15];
+    }
+    return path + L".json";
+}
+
+void Journal::persist(const Json& record) { writeAtomic(taskPath(record.at("id").string(), false), record.dump()); }
+
+void Journal::archive(const Json& record) {
+    const auto& id = record.at("id").string();
+    require(terminal(record.at("status").string()), "Storage", "cannot archive a nonterminal task");
+    win(MoveFileExW(taskPath(id, false).c_str(), taskPath(id, true).c_str(), MOVEFILE_WRITE_THROUGH) != FALSE,
+        "archive terminal task");
+}
+
+Json Journal::find(const std::string& id) const {
+    auto bytes = optionalFile(taskPath(id, false));
+    if (bytes.empty()) bytes = optionalFile(taskPath(id, true));
+    if (bytes.empty()) return {};
+    auto record = Json::parse(bytes);
+    version(record);
+    require(record.at("id").string() == id, "Storage", "task file has a different identifier");
+    return record;
+}
+
+void Journal::recover() {
+    for (;;) {
+        std::vector<std::wstring> batch;
+        visitLive(directory_, [&](const std::wstring& path) {
+            batch.push_back(path);
+            return batch.size() < 32;
+        });
+        if (batch.empty()) return;
+        for (const auto& path : batch) {
+            auto record = Json::parse(fileRead(path));
+            version(record);
+            require(taskPath(record.at("id").string(), false) == path, "Storage", "invalid task snapshot identity");
+            if (!terminal(record.at("status").string())) {
+                record["status"] = "Interrupted";
+                record["resource"] = "Quarantined";
+                record["business"] = "Unknown";
+                record["recovered"] = utc();
+                record["reason"] = "Agent restarted before completion and resource verification";
+                record["cleanupConfirmed"] = false;
+                record["inputReleased"] = false;
+                if (record.at("verification").at("status") == Json("Pending"))
+                    record["verification"]["status"] = "Unknown";
+                persist(record);
+            }
+            if (record.at("resource") == Json("Quarantined")) hold(record);
+            archive(record);
+        }
+    }
+}
+
+bool Journal::quarantined() const { return !isolation_.at("holds").items().empty(); }
+
+Json Journal::isolationStatus() const {
+    auto snapshot = isolation_;
+    for (auto& hold : snapshot["holds"].items()) {
+        try { hold["workerState"] = processGone(hold) ? "Exited" : "Unconfirmed"; }
+        catch (const std::exception&) { hold["workerState"] = "Unconfirmed"; }
+    }
+    return snapshot;
+}
+
+void Journal::storeIsolation(const Json& next) {
+    writeAtomic(directory_ + L"\\isolation.json", next.dump());
+    isolation_ = next;
+}
+
+void Journal::hold(const Json& record) {
+    auto next = isolation_;
+    auto& holds = next["holds"].items();
+    for (const auto& hold : holds)
+        if (hold.at("execution") == record.at("execution")) return;
+    require(holds.size() < 32, "Storage", "isolation evidence limit reached");
+    auto hold = Json::object({{"id", record.at("id")}, {"execution", record.at("execution")},
+        {"reason", record.find("reason") ? record.at("reason") : Json("Unconfirmed resource state")},
+        {"business", record.at("business")}, {"at", utc()},
+        {"cleanup", record.find("cleanupConfirmed") ? record.at("cleanupConfirmed") : Json(false)},
+        {"inputReleased", record.find("inputReleased") ? record.at("inputReleased") : Json(false)}});
+    for (const auto* key : {"job", "workerPid", "workerCreated", "targetSnapshot"})
+        if (const auto value = record.find(key)) hold[key] = *value;
+    holds.push_back(std::move(hold));
+    storeIsolation(next);
+}
+
+Json Journal::release(const Json& evidence) {
+    require(quarantined(), "NotFound", "desktop has no active isolation");
+    require(activeDesktop(), "Desktop", "interactive desktop is unavailable");
+    for (const auto& hold : isolation_.at("holds").items())
+        require(processGone(hold), "StillOccupied", "old process or Job exit could not be confirmed");
+    for (int key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2, VK_CONTROL,
+                    VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_PACKET})
+        require(!(GetAsyncKeyState(key) & 0x8000), "InputHeld", "input is still active");
+    auto reviewed = evidence;
+    reviewed["at"] = utc();
+    reviewed["holds"] = isolation_.at("holds");
+    reviewed["jobsEmpty"] = true;
+    reviewed["inputClear"] = true;
+    reviewed["id"] = utf8(uniqueName());
+    // Persist the review before releasing the gate. A crash before the second write keeps isolation active.
+    writeAtomic(directory_ + L"\\reviews\\" + wide(reviewed.at("id").string()) + L".json", reviewed.dump());
+    storeIsolation(Json::object({{"v", 1}, {"holds", Json::array()}, {"lastReview", reviewed.at("id")}}));
+    return reviewed;
+}
+
+} // namespace s1

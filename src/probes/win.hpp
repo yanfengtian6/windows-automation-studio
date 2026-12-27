@@ -101,9 +101,10 @@ private:
     DWORD pid_ = 0;
 };
 
-inline Handle killJob() {
-    Handle job(CreateJobObjectW(nullptr, nullptr));
+inline Handle killJob(const wchar_t* name = nullptr) {
+    Handle job(CreateJobObjectW(nullptr, name));
     win(job != nullptr, "CreateJobObjectW");
+    check(!name || GetLastError() != ERROR_ALREADY_EXISTS, "job identity already exists");
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     win(SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,

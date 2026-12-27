@@ -23,6 +23,13 @@ public:
         require(started.at("op").string() == "start", "Protocol", "Worker requires an Agent start handshake");
         start_ = started.at("args");
         execution_ = textField(start_, "execution", 50);
+        {
+            const auto name = wide(textField(start_, "job", 144));
+            const Handle job(OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, name.c_str()));
+            BOOL member = FALSE;
+            require(job && IsProcessInJob(GetCurrentProcess(), job.get(), &member) && member,
+                    "AccessDenied", "Worker is outside the Agent job for this execution");
+        }
         exchange("hello", Json::object({{"pid", static_cast<int64_t>(GetCurrentProcessId())}}));
     }
 
@@ -54,12 +61,31 @@ Json inspect(Automation& uia, const Json& plan) {
     if (mode == "pick") return uia.pick();
     if (mode == "locate") return uia.inspect(plan.at("rule"));
     if (mode == "ref") return uia.inspectRef(plan.at("route"));
+    if (mode == "review") return uia.observe(plan);
     throw Error("Unsupported", "unknown inspection mode");
 }
 
 void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::string& fault) {
     validateTask(plan);
     uia.validateVerification(plan);
+    const auto rule = plan.find("verify");
+    Json before;
+    const bool needsChange = rule && (requiresTransition(plan) || changeVerification(*rule));
+    if (rule) {
+        before = uia.observe(*rule);
+        channel.exchange("baseline", Json::object({{"observation", before}}));
+        if (skipSatisfied(*rule) && compareObservation(*rule, before) == Match::Yes) {
+            channel.final(Json::object({{"ok", true},
+                {"verification", verificationEvidence(*rule, before, before, false, true)}}));
+            return;
+        }
+        if (needsChange && !observationValue(before)) {
+            channel.final(Json::object({{"ok", false}, {"code", "VerificationUnknown"},
+                {"message", "no trustworthy state before this action"},
+                {"verification", verificationEvidence(*rule, before, Json{}, true)}}));
+            return;
+        }
+    }
     int index = 0;
     for (const auto& step : plan.at("steps").items()) {
         std::string permit;
@@ -82,10 +108,11 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
             require(detail.at("status").string() == "Available", "Unavailable", "requested property is unavailable");
         ++index;
     }
-    if (const auto verify = plan.find("verify")) {
-        auto result = uia.verify(*verify);
+    if (rule) {
+        auto result = uia.verify(*rule, before, needsChange);
         const bool passed = result.at("status").string() == "Passed";
-        channel.final(Json::object({{"ok", passed}, {"code", passed ? "" : "VerificationFailed"},
+        const bool knownFailure = result.at("status") == Json("Failed");
+        channel.final(Json::object({{"ok", passed}, {"code", passed ? "" : knownFailure ? "VerificationFailed" : "VerificationUnknown"},
             {"message", passed ? "" : "independent target readback did not verify the expected value"},
             {"verification", std::move(result)}}));
     } else {
@@ -126,16 +153,7 @@ int wmain(int argc, wchar_t** argv) {
                     "InvalidArgument", "invalid inherited pipe handle");
         s1::Pipe channel(s0::Handle(reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(address))));
         s1::require(GetFileType(channel.get()) == FILE_TYPE_PIPE, "AccessDenied", "inherited handle is not a pipe");
-        BOOL managed = FALSE;
-        ULONG serverPid = 0;
-        s0::win(IsProcessInJob(GetCurrentProcess(), nullptr, &managed) && managed &&
-                GetNamedPipeServerProcessId(channel.get(), &serverPid), "verify Worker supervision");
-        s0::Handle server(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, serverPid));
-        wchar_t serverImage[1024]{};
-        DWORD length = ARRAYSIZE(serverImage);
-        s1::require(server && QueryFullProcessImageNameW(server.get(), 0, serverImage, &length) &&
-                    _wcsicmp(serverImage, platform::sibling(L"AutomationAgent.exe").c_str()) == 0,
-                    "AccessDenied", "private pipe server is not AutomationAgent");
+        s1::verifyAgentServer(s1::Scope(), channel.get());
         int exit = 1;
         std::thread automation([&] {
             try { exit = s1::worker(channel); }

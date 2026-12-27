@@ -2,8 +2,18 @@
 #include "../probes/win.hpp"
 
 #include <charconv>
+#include <cmath>
 
 namespace s1 {
+
+Json::Json(double value) : value_(value) {
+    require(std::isfinite(value), "InvalidJson", "expected finite number");
+}
+
+double Json::real() const {
+    if (const auto integer = std::get_if<int64_t>(&value_)) return static_cast<double>(*integer);
+    return read<double>("expected number");
+}
 
 std::wstring wide(std::string_view bytes) {
     if (bytes.empty()) return {};
@@ -106,12 +116,32 @@ private:
         input_.remove_prefix(data.size());
     }
     static bool digit(char ch) { return ch >= '0' && ch <= '9'; }
-    int64_t integer() {
+    Json numberValue() {
         const auto start = input_.data();
         if (peek() == '-') take();
         require(digit(peek()), "InvalidJson", "expected signed integer");
         if (peek() == '0') take();
         else while (digit(peek())) take();
+        bool fractional = false;
+        if (peek() == '.') {
+            fractional = true;
+            take();
+            require(digit(peek()), "InvalidJson", "missing fractional digits");
+            while (digit(peek())) take();
+        }
+        if (peek() == 'e' || peek() == 'E') {
+            fractional = true;
+            take();
+            if (peek() == '+' || peek() == '-') take();
+            require(digit(peek()), "InvalidJson", "missing exponent digits");
+            while (digit(peek())) take();
+        }
+        if (fractional) {
+            double result = 0;
+            const auto end = std::from_chars(start, input_.data(), result);
+            require(end.ec == std::errc{} && end.ptr == input_.data(), "InvalidJson", "number out of range");
+            return Json(result);
+        }
         int64_t result = 0;
         const auto end = std::from_chars(start, input_.data(), result);
         require(end.ec == std::errc{} && end.ptr == input_.data(), "InvalidJson", "integer out of range");
@@ -189,7 +219,7 @@ private:
             need(']');
             return result;
         }
-        default: return integer();
+        default: return numberValue();
         }
     }
 
@@ -202,6 +232,15 @@ void Json::dumpTo(std::string& text) const {
     if (null()) { text += "null"; return; }
     if (const auto flag = std::get_if<bool>(&value_)) { text += *flag ? "true" : "false"; return; }
     if (const auto number = std::get_if<int64_t>(&value_)) { text += std::to_string(*number); return; }
+    if (const auto number = std::get_if<double>(&value_)) {
+        char output[64];
+        const auto result = std::to_chars(output, output + sizeof(output), *number);
+        require(result.ec == std::errc{}, "InvalidJson", "cannot encode number");
+        const std::string_view encoded(output, result.ptr - output);
+        text += encoded;
+        if (encoded.find_first_of(".eE") == std::string_view::npos) text += ".0";
+        return;
+    }
     if (const auto string = std::get_if<std::string>(&value_)) { quote(text, *string); return; }
     if (const auto array = std::get_if<Array>(&value_)) {
         text += '[';

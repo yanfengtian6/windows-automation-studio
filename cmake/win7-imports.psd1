@@ -2,7 +2,7 @@
     # Reviewed import names are shared between x86 and x64; PE machine is checked separately.
     # References and scope of this list are recorded in docs/ROADMAP.md.
     'comctl32.dll' = 'InitCommonControlsEx'
-    'advapi32.dll' = 'ConvertSidToStringSidW ConvertStringSecurityDescriptorToSecurityDescriptorW EqualSid GetSidSubAuthority GetSidSubAuthorityCount GetTokenInformation OpenProcessToken'
+    'advapi32.dll' = 'ConvertSidToStringSidW ConvertStringSecurityDescriptorToSecurityDescriptorW EqualSid GetSidSubAuthority GetSidSubAuthorityCount GetTokenInformation OpenProcessToken ConvertStringSidToSidW DuplicateTokenEx GetLengthSid ImpersonateNamedPipeClient OpenThreadToken RevertToSelf SetThreadToken SetTokenInformation'
     'gdi32.dll' = 'CombineRgn CreateFontW CreateRectRgn CreateSolidBrush DeleteObject GetDeviceCaps'
     'ole32.dll' = 'CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize StringFromGUID2'
     'oleacc.dll' = 'AccessibleObjectFromWindow'
@@ -43,6 +43,7 @@ InitializeProcThreadAttributeList DeleteProcThreadAttributeList UpdateProcThread
 CreateDirectoryW CreateMutexW DeleteFileW FindFirstFileW GetFileAttributesW GetFileInformationByHandle
 GetNamedPipeClientProcessId GetNamedPipeClientSessionId GetNamedPipeServerProcessId GetNamedPipeServerSessionId
 GetProcessTimes GetSystemTime MoveFileExW ProcessIdToSessionId QueryFullProcessImageNameW SetEvent WaitForMultipleObjects
+GetNamedPipeInfo OpenJobObjectW ReleaseMutex
 '@
     'user32.dll' = @'
 AdjustWindowRectEx AllowSetForegroundWindow AppendMenuW CheckRadioButton ClientToScreen CloseDesktop

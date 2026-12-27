@@ -27,6 +27,7 @@ struct Target {
     bool running = false;
     bool delayedApply = false;
     bool rebuilding = false;
+    bool holdRun = false;
     const char* initError = nullptr;
 
     ~Target() { if (font) DeleteObject(font); }
@@ -159,7 +160,7 @@ struct Target {
 
     void start() {
         ++run;
-        running = SetTimer(window, completeTimer, 650, nullptr) != 0;
+        running = holdRun || SetTimer(window, completeTimer, 650, nullptr) != 0;
         set(mock::state, running ? L"Running:" + std::to_wstring(run) : L"Timer error");
     }
 
@@ -258,6 +259,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         case mock::rebuildWindow:
             target->rebuilding = true;
             DestroyWindow(window);
+            return 0;
+        case mock::holdCompletion:
+            target->holdRun = wparam != 0;
             return 0;
         }
     } catch (const std::exception& error) {

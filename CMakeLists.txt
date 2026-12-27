@@ -18,7 +18,7 @@ add_executable(AutomationS0Probe
 
 add_library(AutomationS1Common STATIC
     src/s1/json.cpp src/s1/local.cpp src/s1/schema.cpp src/s1/window.cpp)
-add_executable(AutomationAgent src/s1/agent.cpp cmake/s0.rc)
+add_executable(AutomationAgent src/s1/agent.cpp src/s1/journal.cpp cmake/s0.rc)
 add_executable(AutomationWorker src/s1/worker.cpp src/s1/uia.cpp cmake/s0.rc)
 add_executable(AutomationStudio WIN32 src/s1/studio.cpp cmake/s0.rc)
 add_executable(AutomationS1Tests tests/s1_integration.cpp cmake/s0.rc)

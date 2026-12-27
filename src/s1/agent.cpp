@@ -1,5 +1,6 @@
 #include "schema.hpp"
 #include "window.hpp"
+#include "journal.hpp"
 
 #include <algorithm>
 #include <thread>
@@ -8,15 +9,6 @@ namespace s1 {
 namespace {
 
 using namespace s0;
-
-std::string utc() {
-    SYSTEMTIME now{};
-    GetSystemTime(&now);
-    char value[32]{};
-    std::snprintf(value, sizeof(value), "%04u-%02u-%02uT%02u:%02u:%02uZ",
-        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
-    return value;
-}
 
 std::string cause(const std::exception& error) {
     const auto typed = dynamic_cast<const Error*>(&error);
@@ -38,11 +30,6 @@ struct Run {
     Handle cancellation{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
 };
 
-struct FindFiles {
-    HANDLE value;
-    ~FindFiles() { if (value != INVALID_HANDLE_VALUE) FindClose(value); }
-};
-
 class Agent {
 public:
     explicit Agent(const wchar_t* testDirectory)
@@ -51,10 +38,10 @@ public:
         win(one_ != nullptr, "create desktop ownership mutex");
         require(existing != ERROR_ALREADY_EXISTS, "AgentExists", "another Agent owns this desktop");
         testing_ = testDirectory != nullptr;
-        directory_ = testing_ ? testDirectory : userDirectory() + L"\\tasks-" +
-                     std::to_wstring(scope_.session) + L"-" + scope_.desktop;
-        ensureDirectory(directory_);
-        recover();
+        const auto production = userDirectory() + L"\\tasks-" + std::to_wstring(scope_.session) + L"-" + scope_.desktop;
+        if (testing_) Journal::requireProductionIdle(production);
+        journal_ = std::make_unique<Journal>(testing_ ? testDirectory : production);
+        journal_->recover();
     }
 
     ~Agent() {
@@ -74,12 +61,17 @@ public:
                 win(GetNamedPipeClientSessionId(pipe.get(), &session) &&
                     GetNamedPipeClientProcessId(pipe.get(), &pid), "pipe client identity");
                 Handle client(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-                require(client && session == scope_.session && sameUserAtAllowedIntegrity(client.get()),
+                require(client && session == scope_.session && sameUserAtAllowedIntegrity(client.get(), true),
                         "AccessDenied", "pipe client is outside Agent's user, session or integrity level");
                 const auto command = pipe.receive(deadline(800));
+                checkPipeClient(pipe.get());
                 Json reply;
                 try { reply = success(handle(command, pid)); }
                 catch (const std::exception& error) { reply = failure(cause(error), error.what()); }
+                if (dropSubmitReply_ && command.at("op") == Json("submit") && reply.at("ok").boolean()) {
+                    dropSubmitReply_ = false;
+                    continue;
+                }
                 pipe.send(reply, deadline(800));
             } catch (const std::exception&) {
                 // Timeout, malformed request or disconnect only closes this client connection.
@@ -88,57 +80,43 @@ public:
     }
 
 private:
-    std::wstring recordPath(std::string_view id) const {
-        // Preserve the protocol's case-sensitive IDs on case-insensitive Windows volumes.
-        constexpr wchar_t hex[] = L"0123456789abcdef";
-        auto path = directory_ + L"\\task-";
-        for (const unsigned char ch : id) {
-            path += hex[ch >> 4];
-            path += hex[ch & 15];
-        }
-        return path + L".json";
-    }
-
     void persist(const Run& run) {
         if (!run.formal) return;
-        try { writeAtomic(recordPath(run.record.at("id").string()), run.record.dump()); }
-        catch (...) { storageBlocked_ = quarantined_ = true; throw; }
+        try { journal_->persist(run.record); }
+        catch (...) { storageBlocked_ = true; throw; }
     }
 
-    void recover() {
-        WIN32_FIND_DATAW item{};
-        const auto match = directory_ + L"\\task-*.json";
-        FindFiles search{FindFirstFileW(match.c_str(), &item)};
-        if (search.value == INVALID_HANDLE_VALUE) {
-            win(GetLastError() == ERROR_FILE_NOT_FOUND, "enumerate task snapshots");
-            return;
+    bool quarantined() const { return storageBlocked_ || journal_->quarantined(); }
+
+    Json releaseIsolation(const Json& args) {
+        require(!active_ && lease_.empty() && !storageBlocked_, "Busy", "desktop is occupied or storage needs review");
+        require(args.at("inputConfirmed").boolean(), "ConfirmationRequired", "confirm that input is safe");
+        auto evidence = Json::object({{"operatorSid", utf8(scope_.sid)}, {"reason", textField(args, "reason", 512)},
+            {"inputConfirmed", true}});
+        if (const auto proof = args.find("probe")) {
+            const auto found = probes_.find(proof->string());
+            require(found != probes_.end() && found->second->record.at("status") == Json("Succeeded") &&
+                    found->second->record.at("request").at("plan").at("mode") == Json("review"),
+                    "ConfirmationRequired", "no successful Agent readback was supplied");
+            const auto& record = found->second->record;
+            const auto& observation = record.at("data");
+            require(observationValue(observation) && GetTickCount64() -
+                    static_cast<ULONGLONG>(observation.at("sampleTick").number()) <= 60000,
+                    "ConfirmationRequired", "readback is unavailable or expired");
+            const auto target = Target::fromJson(record.at("targetSnapshot"));
+            checkTarget(target, false);
+            for (const auto& hold : journal_->isolation().at("holds").items())
+                require(hasField(hold, "targetSnapshot") && hold.at("targetSnapshot").at("pid").number() == target.pid &&
+                        hold.at("targetSnapshot").at("created").number() == target.created &&
+                        hold.at("targetSnapshot").at("hwnd") == record.at("targetSnapshot").at("hwnd"),
+                        "ConfirmationRequired", "readback belongs to a different target instance");
+            evidence["readback"] = observation;
+            evidence["probe"] = *proof;
+        } else {
+            require(args.at("targetConfirmed").boolean(), "ConfirmationRequired", "confirm the external target state");
+            evidence["externalTargetReviewed"] = true;
         }
-        do {
-            require(!(item.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)),
-                    "Storage", "unexpected task snapshot entry");
-            auto itemRecord = Json::parse(fileRead(directory_ + L"\\" + item.cFileName));
-            version(itemRecord);
-            const auto id = textField(itemRecord, "id", 50);
-            require(validId(id) && recordPath(id) == directory_ + L"\\" + item.cFileName,
-                    "Storage", "invalid task snapshot identity");
-            auto run = std::make_shared<Run>();
-            run->record = std::move(itemRecord);
-            run->formal = true;
-            if (!terminal(run->record.at("status").string())) {
-                run->record["status"] = "Interrupted";
-                run->record["resource"] = "Quarantined";
-                run->record["business"] = "Unknown";
-                run->record["recovered"] = utc();
-                run->record["reason"] = "Agent restarted before completion and resource verification";
-                if (run->record.at("verification").at("status") == Json("Pending"))
-                    run->record["verification"] = Json::object({{"status", "Unknown"}});
-                persist(*run);
-            }
-            quarantined_ |= run->record.at("resource").string() == "Quarantined";
-            require(formal_.size() < 256 && formal_.emplace(id, run).second,
-                    "Storage", "too many or duplicate task snapshots");
-        } while (FindNextFileW(search.value, &item));
-        win(GetLastError() == ERROR_NO_MORE_FILES, "finish enumerating task snapshots");
+        return journal_->release(evidence);
     }
 
     void refreshLease() {
@@ -154,7 +132,14 @@ private:
         refreshLease();
         if (op == "ping")
             return Json::object({{"status", active_ ? active_->record.at("status") : Json("Idle")},
-                {"busy", active_ != nullptr}, {"quarantined", quarantined_}, {"desktop", utf8(scope_.desktop)}});
+                {"busy", active_ != nullptr}, {"quarantined", quarantined()}, {"desktop", utf8(scope_.desktop)}});
+        if (op == "isolation") return journal_->isolationStatus();
+        if (op == "release-isolation") return releaseIsolation(args);
+        if (op == "test-drop-next-submit") {
+            require(testing_ && !active_ && !quarantined(), "AccessDenied", "test fault is unavailable");
+            dropSubmitReply_ = true;
+            return Json::object();
+        }
         if (op == "status") return lookup(textField(args, "id", 50))->record;
         if (op == "cancel") {
             auto run = lookup(textField(args, "id", 50));
@@ -172,7 +157,7 @@ private:
         }
         if (op == "begin-pick") {
             require(!active_ && lease_.empty(), "Busy", "desktop is reserved");
-            require(!quarantined_ && !storageBlocked_, "Quarantined", "desktop requires resource review");
+            require(!quarantined(), "Quarantined", "desktop requires resource review");
             leaseTarget_ = textField(args, "target", 48);
             windows_.resolve(leaseTarget_);
             lease_ = utf8(uniqueName());
@@ -189,8 +174,14 @@ private:
     }
 
     std::shared_ptr<Run> lookup(const std::string& id) {
-        if (const auto it = formal_.find(id); it != formal_.end()) return it->second;
+        if (active_ && active_->record.at("id") == Json(id)) return active_;
         if (const auto it = probes_.find(id); it != probes_.end()) return it->second;
+        auto record = journal_->find(id);
+        if (!record.null()) {
+            auto archived = std::make_shared<Run>();
+            archived->record = std::move(record);
+            return archived;
+        }
         throw Error("NotFound", "unknown task or inspection");
     }
 
@@ -203,17 +194,19 @@ private:
         const auto id = formal ? textField(args, "id", 50) : utf8(uniqueName());
         require(validId(id), "InvalidField", "invalid request identifier");
         if (formal) {
-            if (const auto previous = formal_.find(id); previous != formal_.end()) {
-                require(previous->second->record.at("request") == args, "Conflict", "request identifier reused with different content");
-                return previous->second->record;
+            auto previous = journal_->find(id);
+            if (!previous.null()) {
+                require(previous.at("request") == args, "Conflict", "request identifier reused with different content");
+                return previous;
             }
             validateTask(snapshot);
-            require(formal_.size() < 256, "Limit", "local task journal capacity reached");
         }
         require(!active_, "Busy", "desktop already has an execution or inspection");
-        require(!storageBlocked_ && (!quarantined_ || !formal), "Quarantined", "desktop requires resource review");
+        require(!storageBlocked_ && (!quarantined() || !formal), "Quarantined", "desktop requires resource review");
         const auto targetId = textField(snapshot, "target", 48);
         const auto target = windows_.resolve(targetId);
+        if (testing_) require(_wcsicmp(target.image.c_str(), platform::sibling(L"AutomationMockTarget.exe").c_str()) == 0,
+                              "AccessDenied", "isolated test Agent may only automate its mock target");
         if (!formal && snapshot.at("mode").string() == "pick") {
             require(caller == leaseOwner_ && !lease_.empty() && targetId == leaseTarget_
                     && lease_ == textField(args, "lease", 50),
@@ -243,8 +236,7 @@ private:
             {"business", "NotApplicable"}, {"actions", Json::array()}, {"intents", Json::array()},
             {"verification", Json::object({{"status", hasField(snapshot, "verify") ? "Pending" : "NotRequired"}})}});
         persist(*run);
-        if (formal) formal_.emplace(id, run);
-        else {
+        if (!formal) {
             if (probes_.size() >= 100) probes_.clear();
             probes_.emplace(id, run);
         }
@@ -256,19 +248,26 @@ private:
             run->record["resource"] = "Available";
             active_.reset();
             persist(*run);
+            if (run->formal) journal_->archive(run->record);
             throw;
         }
         return run->record;
     }
 
     void authorize(Run& run, Pipe& pipe, const Json& args) {
-        const auto& steps = run.record.at("request").at("plan").at("steps").items();
+        const auto& plan = run.record.at("request").at("plan");
+        const auto& steps = plan.at("steps").items();
         const auto index = static_cast<size_t>(intField(args, "index", 0, 7));
         require(run.formal && !run.outstanding && index == run.record.at("actions").items().size() && index < steps.size(),
                 "Protocol", "unexpected action intent");
         const auto& action = steps.at(index).at("action").string();
         require(dispatches(action) && WaitForSingleObject(run.cancellation.get(), 0) == WAIT_TIMEOUT &&
                 GetTickCount64() < run.end && !storageBlocked_, "Cancelled", "action permission unavailable");
+        if (const auto verification = plan.find("verify")) {
+            const auto baseline = run.record.at("verification").find("before");
+            require(baseline && ((!requiresTransition(plan) && !changeVerification(*verification)) ||
+                    observationValue(*baseline)), "VerificationUnknown", "action requires a trustworthy baseline");
+        }
         windows_.resolve(run.record.at("request").at("plan").at("target").string());
         run.outstanding = true;
         const auto permit = utf8(uniqueName());
@@ -309,7 +308,8 @@ private:
             identity = run.record.at("execution");
         }
         pipe.send(request("start", Json::object({{"target", run.target.toJson()}, {"plan", snapshot},
-            {"formal", run.formal}, {"execution", identity}, {"fault", run.fault}})), run.end, run.cancellation.get());
+            {"formal", run.formal}, {"execution", identity}, {"fault", run.fault},
+            {"job", run.record.at("job")}})), run.end, run.cancellation.get());
         auto hello = pipe.receive(run.end, run.cancellation.get(), run.targetProcess.get());
         require(hello.at("op").string() == "hello" && hello.at("args").at("execution") == identity &&
                 hello.at("args").at("pid").number() == pid, "Protocol", "Worker handshake did not match its launch");
@@ -327,14 +327,33 @@ private:
             const auto& args = response.at("args");
             std::lock_guard guard(mutex_);
             require(args.at("execution") == identity, "Protocol", "stale Worker execution identifier");
-            if (op == "intent") authorize(run, pipe, args);
+            if (op == "baseline") {
+                require(run.formal && hasField(snapshot, "verify") && run.record.at("intents").items().empty() &&
+                        run.record.at("actions").items().empty() && !hasField(run.record.at("verification"), "before"),
+                        "Protocol", "unexpected baseline event");
+                run.record["verification"]["before"] = args.at("observation");
+                persist(run);
+                pipe.send(success(), run.end, run.cancellation.get());
+            } else if (op == "intent") authorize(run, pipe, args);
             else if (op == "step") acceptStep(run, pipe, args);
             else if (op == "final") {
                 require(!run.outstanding, "Protocol", "Worker lost the result of a permitted action");
                 if (run.formal && args.at("ok").boolean()) {
-                    require(run.record.at("actions").items().size() == snapshot.at("steps").items().size() &&
-                            (!hasField(snapshot, "verify") || args.at("verification").at("status").string() == "Passed"),
-                            "Protocol", "task completion lacks required action or verification evidence");
+                    bool skipped = false;
+                    if (const auto rule = snapshot.find("verify")) {
+                        const auto& proof = args.at("verification");
+                        const auto& baseline = run.record.at("verification").at("before");
+                        skipped = proof.at("outcome") == Json("AlreadySatisfied");
+                        require(!skipped || (skipSatisfied(*rule) && settingsOnly(snapshot) &&
+                                run.record.at("intents").items().empty() && run.record.at("actions").items().empty() &&
+                                proof.at("after") == baseline), "Protocol", "unapproved idempotent skip");
+                        const auto assessed = verificationEvidence(*rule, baseline, proof.at("after"),
+                            requiresTransition(snapshot) || changeVerification(*rule), skipped);
+                        require(proof == assessed && assessed.at("status") == Json("Passed"),
+                                "Protocol", "task completion lacks valid evidence");
+                    }
+                    require(skipped || run.record.at("actions").items().size() == snapshot.at("steps").items().size(),
+                            "Protocol", "task completion lacks action results");
                 }
                 require(WaitForSingleObject(run.cancellation.get(), 0) == WAIT_TIMEOUT, "Cancelled", "task was cancelled");
                 run.finalizing = true;
@@ -354,6 +373,7 @@ private:
                 std::lock_guard guard(mutex_);
                 require(WaitForSingleObject(run.cancellation.get(), 0) == WAIT_TIMEOUT, "Cancelled", "task was cancelled");
                 run.record["status"] = "Preparing";
+                run.record["job"] = utf8(L"Local\\AutomationStudio.Worker." + uniqueName());
                 if (run.formal) {
                     const auto& steps = run.record.at("request").at("plan").at("steps").items();
                     grantForeground = std::any_of(steps.begin(), steps.end(), [](const Json& step) {
@@ -370,9 +390,15 @@ private:
             client.close();
             worker = std::make_unique<platform::ManagedProcess>(platform::sibling(L"AutomationWorker.exe"),
                 L"--child " + std::to_wstring(reinterpret_cast<UINT_PTR>(inherited.get())),
-                std::vector<HANDLE>{inherited.get()});
+                std::vector<HANDLE>{inherited.get()}, false, wide(run.record.at("job").string()).c_str());
             inherited.reset();
             if (grantForeground) AllowSetForegroundWindow(worker->pid());
+            {
+                std::lock_guard guard(mutex_);
+                run.record["workerPid"] = static_cast<int64_t>(worker->pid());
+                run.record["workerCreated"] = processCreation(worker->process());
+                persist(run);
+            }
             final = exchangeWorker(run, server, worker->pid());
             server.close();
         } catch (const std::exception& problem) {
@@ -407,27 +433,30 @@ private:
                 }
             }
             if (run.record.at("verification").at("status") == Json("Pending"))
-                run.record["verification"] = Json::object({{"status", "Unknown"}});
+                run.record["verification"]["status"] = "Unknown";
             const auto& verification = run.record.at("verification").at("status").string();
             const bool unknown = run.outstanding || run.actionUnknown ||
                 (run.possibleEffect && verification != "Passed" && verification != "Failed");
             if (run.outstanding) run.record["actions"].items().push_back(Json::object({
                 {"status", "Unknown"}, {"driver", "Worker"}, {"detail", "permission issued; no result received"},
                 {"inputReleased", false}}));
-            if (!cleaned || run.releaseFailed || unknown || (run.possibleEffect && verification != "Passed"))
-                quarantined_ = true;
-            run.record["resource"] = quarantined_ ? "Quarantined" : "Available";
+            const bool unsafe = !cleaned || run.releaseFailed || unknown || (run.possibleEffect && verification != "Passed");
+            run.record["resource"] = unsafe || quarantined() ? "Quarantined" : "Available";
             run.record["business"] = verification == "Passed" ? "Verified" : verification == "Failed" ? "Rejected" :
-                unknown ? "Unknown" : "NotApplicable";
+                unknown || verification == "Unknown" ? "Unknown" : "NotApplicable";
             run.record["status"] = cancelled ? "Cancelled" : timedOut ? "TimedOut" :
                 errorCode == "Disconnected" ? "Interrupted" :
                 completed && error.empty() && cleaned && !unknown ? "Succeeded" : "Failed";
             run.record["reason"] = !cleaned ? "Worker resource cleanup could not be confirmed" : error;
             run.record["code"] = !cleaned ? "CleanupFailed" : errorCode;
+            run.record["cleanupConfirmed"] = cleaned;
+            run.record["inputReleased"] = !run.releaseFailed && !run.outstanding;
             run.record["finished"] = utc();
             persist(run);
+            if (unsafe) journal_->hold(run.record);
+            if (run.formal) journal_->archive(run.record);
         } catch (const std::exception& problem) {
-            storageBlocked_ = quarantined_ = true;
+            storageBlocked_ = true;
             run.record["status"] = "Failed";
             run.record["resource"] = "Quarantined";
             run.record["code"] = "Storage";
@@ -440,13 +469,12 @@ private:
     Scope scope_;
     Handle one_;
     WindowRegistry windows_;
-    std::wstring directory_;
+    std::unique_ptr<Journal> journal_;
     bool testing_ = false;
     bool stopping_ = false;
     bool storageBlocked_ = false;
-    bool quarantined_ = false;
+    bool dropSubmitReply_ = false;
     std::mutex mutex_;
-    std::map<std::string, std::shared_ptr<Run>> formal_;
     std::map<std::string, std::shared_ptr<Run>> probes_;
     std::shared_ptr<Run> active_;
     std::thread execution_;

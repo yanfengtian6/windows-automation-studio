@@ -18,7 +18,10 @@ std::wstring uniqueName();
 std::wstring userDirectory();
 void ensureDirectory(const std::wstring& path);
 bool activeDesktop();
-bool sameUserAtAllowedIntegrity(HANDLE process);
+bool sameUserAtAllowedIntegrity(HANDLE process, bool exact = false);
+void checkPipeClient(HANDLE pipe);
+DWORD verifyAgentServer(const Scope& scope, HANDLE pipe);
+struct Rejected : Error { using Error::Error; };
 std::string fileRead(const std::wstring& path, bool missingAllowed = false);
 void writeAtomic(const std::wstring& path, std::string_view data);
 

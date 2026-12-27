@@ -160,6 +160,25 @@ bool Automation::isWithin(const Element& element, const Element& ancestor) {
 }
 
 Json Automation::property(const Element& element, std::string_view name) {
+    if (name == "ToggleState" || name == "SelectionState") {
+        try {
+            if (name == "ToggleState") {
+                const auto toggle = mode<IUIAutomationTogglePattern>(element, UIA_TogglePatternId);
+                if (!toggle) return unavailable();
+                ToggleState state{};
+                const auto hr = toggle->get_CurrentToggleState(&state);
+                if (FAILED(hr)) return propertyError(hr);
+                return observed(state == ToggleState_On ? "On" : state == ToggleState_Off ? "Off" : "Indeterminate");
+            }
+            const auto selected = mode<IUIAutomationSelectionItemPattern>(element, UIA_SelectionItemPatternId);
+            if (!selected) return unavailable();
+            BOOL state = FALSE;
+            const auto hr = selected->get_CurrentIsSelected(&state);
+            return FAILED(hr) ? propertyError(hr) : observed(state != FALSE);
+        } catch (const std::exception& error) {
+            return Json::object({{"status", "Error"}, {"value", Json{}}, {"message", error.what()}});
+        }
+    }
     if (name == "BoundingRectangle") {
         RECT bounds{};
         const HRESULT hr = element->get_CurrentBoundingRectangle(&bounds);
@@ -203,7 +222,8 @@ Json Automation::property(const Element& element, std::string_view name) {
 Json Automation::describe(const Element& element) {
     auto properties = Json::object();
     for (const auto* field : {"Name", "AutomationId", "ControlType", "ClassName", "ProcessId", "IsEnabled",
-                              "IsOffscreen", "Value", "BoundingRectangle", "Patterns", "ValueIsReadOnly", "LocalizedControlType"})
+                              "IsOffscreen", "Value", "BoundingRectangle", "Patterns", "ValueIsReadOnly", "LocalizedControlType",
+                              "ToggleState", "SelectionState"})
         properties[field] = property(element, field);
     auto selector = Json::object();
     const auto id = available(properties.at("AutomationId"));
@@ -571,26 +591,29 @@ void Automation::validateVerification(const Json& plan) {
     }
 }
 
-Json Automation::verify(const Json& description) {
-    const auto propertyName = textField(description, "property", 32);
-    const auto expected = textField(description, "expected", 1024, true);
-    const auto end = deadline(static_cast<DWORD>(intField(description, "waitMs", 100, 5000)));
-    Json actual;
-    bool matched = false;
-    do {
+Json Automation::observe(const Json& description) {
+    try {
         checkTarget(target_, false);
         const auto element = locate(description.at("rule"));
-        actual = property(element, propertyName);
-        if (const auto value = available(actual)) {
-            const auto compare = propertyName == "Name" || propertyName == "Value" ||
-                propertyName == "AutomationId" || propertyName == "ClassName" ? value->string() : value->dump();
-            matched = compare == expected;
-        }
-        if (matched) break;
+        auto result = property(element, textField(description, "property", 32));
+        result["sampleTick"] = static_cast<int64_t>(GetTickCount64());
+        return result;
+    } catch (const Error& error) {
+        return Json::object({{"status", error.code == "NoMatch" ? "Unavailable" : "Error"},
+            {"value", Json{}}, {"code", error.code}, {"message", error.what()},
+            {"sampleTick", static_cast<int64_t>(GetTickCount64())}});
+    }
+}
+
+Json Automation::verify(const Json& description, const Json& before, bool needsChange) {
+    const auto end = deadline(static_cast<DWORD>(intField(description, "waitMs", 100, 5000)));
+    Json evidence;
+    do {
+        evidence = verificationEvidence(description, before, observe(description), needsChange);
+        if (evidence.at("status") == Json("Passed")) break;
         Sleep(60);
     } while (GetTickCount64() < end);
-    return Json::object({{"status", matched ? "Passed" : available(actual) ? "Failed" : "Unknown"},
-                         {"expected", expected}, {"actual", actual}, {"property", propertyName}, {"source", "UIA"}});
+    return evidence;
 }
 
 } // namespace s1

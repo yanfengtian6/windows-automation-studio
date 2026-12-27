@@ -5,6 +5,7 @@
 #include "../src/probes/mock_contract.hpp"
 
 #include <commctrl.h>
+#include <sddl.h>
 
 namespace {
 
@@ -162,6 +163,11 @@ public:
         studio = waitWindow(*studioProcess, ui::studioClass);
         check(poll(5000, [&] { return send(GetDlgItem(studio, ui::windows), LB_GETCOUNT) > 0; }),
               "Studio did not load the Agent window list");
+    }
+    void stopAgent() {
+        rpc("shutdown");
+        check(WaitForSingleObject(agent->process(), 3000) == WAIT_OBJECT_0 && agent->clean(), "Agent did not stop");
+        agent.reset();
     }
     void launchMock() {
         mockProcess = std::make_unique<platform::ManagedProcess>(platform::sibling(L"AutomationMockTarget.exe"), L"");
@@ -472,6 +478,193 @@ void cleanupFailure(Fixture& test) {
     test.expectedError("Quarantined", [&] { test.submit("cleanup-conflict", task); });
 }
 
+void verificationPolicy(Fixture& test) {
+    auto existing = verify(mock::applied, "1");
+    existing["allowSatisfied"] = true;
+    test.submit("already-satisfied", test.plan(Json::array({step("SetValue", locator(mock::edit), "1")}), existing));
+    const auto skipped = test.await("already-satisfied");
+    check(skipped.at("status") == Json("Succeeded") && skipped.at("intents").items().empty() &&
+          skipped.at("verification").at("outcome") == Json("AlreadySatisfied"), "idempotent skip was not recorded");
+    auto toggle = Json::object({{"rule", locator(mock::check)}, {"property", "ToggleState"},
+        {"mode", "Change"}, {"expected", "On"}, {"waitMs", 800}});
+    test.submit("toggle-attribute", test.plan(Json::array({step("Toggle", locator(mock::check))}), toggle));
+    const auto toggled = test.await("toggle-attribute").at("verification");
+    check(toggled.at("status") == Json("Passed") && toggled.at("before").at("value") == Json("Off") &&
+          toggled.at("after").at("value") == Json("On"), "toggle state change not verified");
+    auto range = verify(mock::applied, "63");
+    range["comparison"] = "Range";
+    range["expected"] = Json::array({62.5, 63.5});
+    test.submit("delay-range", test.plan(Json::array({step("SetValue", locator(mock::edit), "63"),
+        step("Invoke", locator(mock::apply))}), range));
+    const auto delayed = test.await("delay-range").at("verification");
+    check(delayed.at("status") == Json("Passed") && delayed.at("after").at("value") == Json("63") &&
+          delayed.at("before").at("value") == Json("1"), "delayed numeric range verification");
+    auto running = verify(mock::state, "Completed", 1800);
+    running["comparison"] = "Contains";
+    running["mode"] = "Change";
+    auto start = test.plan(Json::array({step("Invoke", locator(mock::start))}), running);
+    test.submit("new-start", start);
+    check(test.await("new-start").at("verification").at("after").at("value") == Json("Completed:1"),
+          "fresh run did not verify a changed completion state");
+    send(test.mockWindow, mock::holdCompletion, TRUE);
+    send(GetDlgItem(test.mockWindow, mock::start), BM_CLICK);
+    check(text(GetDlgItem(test.mockWindow, mock::state)) == L"Running:2", "repeat-start fixture not active");
+    auto alreadyRunning = verify(mock::state, "Running", 250);
+    alreadyRunning["comparison"] = "Contains";
+    test.submit("repeat-start", test.plan(Json::array({step("Invoke", locator(mock::start))}), alreadyRunning));
+    const auto repeated = test.await("repeat-start");
+    const auto& evidence = repeated.at("verification");
+    check(repeated.at("business") == Json("Unknown") && evidence.at("status") == Json("Unknown") &&
+          evidence.at("before").at("value") == evidence.at("after").at("value"),
+          "pre-existing Running was misattributed to the repeated command");
+}
+
+void reconnectSubmission(Fixture& test) {
+    test.launchStudio();
+    test.chooseTarget();
+    test.saveRule(mock::edit, L"Frequency");
+    test.saveRule(mock::apply, L"Apply");
+    test.saveRule(mock::applied, L"Applied");
+    combo(test.studio, ui::resourceList, L"Frequency", true);
+    combo(test.studio, ui::applyResource, L"Apply");
+    combo(test.studio, ui::verifyResource, L"Applied");
+    set(GetDlgItem(test.studio, ui::valueId), L"123");
+    set(GetDlgItem(test.studio, ui::expectedValue), L"123");
+    send(GetDlgItem(test.mockWindow, mock::check), BM_SETCHECK, BST_CHECKED);
+    check(poll(4000, [&] { return IsWindowEnabled(GetDlgItem(test.studio, ui::run)) != FALSE; }),
+          "reconnect fixture action was not ready");
+    test.rpc("test-drop-next-submit");
+    command(test.studio, ui::run);
+    check(poll(3500, [&] { return text(GetDlgItem(test.studio, ui::logBox)).find(L"提交结果未知") != std::wstring::npos; }),
+          "Studio did not observe the missing response");
+    const auto pendingPath = test.elements_ + L".pending.json";
+    const auto sent = Json::parse(fileRead(pendingPath)).at("pending");
+    const auto id = sent.at("args").at("id").string();
+    test.terminate(*test.studioProcess);
+    test.studioProcess.reset();
+    const auto accepted = test.await(id);
+    check(accepted.at("status") == Json("Succeeded"), "request failed to complete during Studio disconnect");
+    test.stopAgent();
+    test.studioProcess = std::make_unique<platform::ManagedProcess>(platform::sibling(L"AutomationStudio.exe"),
+        L"--test-profile " + test.elements_);
+    test.studio = waitWindow(*test.studioProcess, ui::studioClass);
+    check(poll(3000, [&] { return text(GetDlgItem(test.studio, ui::logBox)).find(L"恢复待确认任务") != std::wstring::npos; }),
+          "reopened Studio did not recover its request journal");
+    check(Json::parse(fileRead(pendingPath)).at("pending") == sent, "offline status lookup discarded original request");
+    test.launchAgent();
+    check(poll(6000, [&] { return Json::parse(fileRead(pendingPath)).at("pending").null(); }),
+          "Studio did not resolve its original task after reconnect");
+    const auto deduplicated = call(test.scope_, sent);
+    check(deduplicated.at("execution") == accepted.at("execution") && deduplicated.at("intents").items().size() == 2,
+          "recovery duplicated an accepted request");
+}
+
+std::wstring encodedTaskName(std::string_view id) {
+    std::wstring name = L"task-";
+    for (unsigned char ch : id) {
+        name += L"0123456789abcdef"[ch >> 4];
+        name += L"0123456789abcdef"[ch & 15];
+    }
+    return name + L".json";
+}
+
+void historyRetention(Fixture& test) {
+    const auto plan = test.plan(Json::array({step("GetValue", locator(mock::edit))}));
+    test.submit("seed", plan);
+    const auto seed = test.await("seed");
+    test.stopAgent();
+    // Simulate the pre-archive layout with 270 terminal records.
+    for (int i = 0; i < 270; ++i) {
+        const auto id = "legacy-" + std::to_string(i);
+        auto old = seed;
+        old["id"] = id;
+        old["request"]["id"] = id;
+        writeAtomic(test.directory_ + L"\\" + encodedTaskName(id), old.dump());
+    }
+    test.launchAgent();
+    check(test.status("legacy-269").at("execution") == seed.at("execution"), "legacy archive was not queryable");
+    check(GetFileAttributesW((test.directory_ + L"\\history\\" + encodedTaskName("legacy-269")).c_str()) !=
+          INVALID_FILE_ATTRIBUTES, "legacy snapshot was not archived");
+    check(test.submit("legacy-269", plan).at("execution") == seed.at("execution"), "archived deduplication failed");
+    check(test.refreshTarget(), "target was not found after history migration");
+    test.submit("post-cap", test.plan(Json::array({step("GetValue", locator(mock::edit))})));
+    check(test.await("post-cap").at("status") == Json("Succeeded"), "new work blocked after 256 archived records");
+    test.stopAgent();
+    test.launchAgent();
+    check(test.status("post-cap").at("status") == Json("Succeeded") &&
+          test.status("legacy-0").at("status") == Json("Succeeded"), "archive lost after restart");
+}
+
+void isolationRecovery(Fixture& test) {
+    cleanupFailure(test);
+    const auto archive = test.directory_ + L"\\history\\" + encodedTaskName("cleanup-fault");
+    test.stopAgent();
+    win(DeleteFileW(archive.c_str()) != FALSE, "remove isolated synthetic history fixture");
+    test.launchAgent();
+    check(test.rpc("ping").at("quarantined").boolean() && !test.rpc("isolation").at("holds").items().empty(),
+          "deleting a synthetic task record bypassed the separate isolation ledger");
+    check(test.refreshTarget(), "target was not found for review");
+    const auto future = test.plan(Json::array({step("GetValue", locator(mock::applied))}));
+    test.expectedError("Quarantined", [&] { test.submit("still-held", future); });
+    test.expectedError("ConfirmationRequired", [&] {
+        test.rpc("release-isolation", Json::object({{"reason", "fixture reviewed"}, {"inputConfirmed", false}}));
+    });
+    const auto probe = test.rpc("inspect", Json::object({{"plan", Json::object({{"target", test.target},
+        {"mode", "review"}, {"rule", locator(mock::applied)}, {"property", "Value"}})}}));
+    const auto read = test.await(probe.at("id").string());
+    check(read.at("data").at("value") == Json("55"), "review did not read effective target value");
+    const auto review = test.rpc("release-isolation", Json::object({{"reason", "fixture applied value confirmed independently"},
+        {"inputConfirmed", true}, {"probe", probe.at("id")}}));
+    check(review.at("jobsEmpty").boolean() && review.at("inputClear").boolean() &&
+          review.at("readback").at("value") == Json("55") && review.at("operatorSid").isString(),
+          "review did not persist process, input, operator and readback evidence");
+    test.submit("after-review", future);
+    check(test.await("after-review").at("status") == Json("Succeeded"), "verified release did not admit work");
+    test.stopAgent();
+    test.launchAgent();
+    check(!test.rpc("ping").at("quarantined").boolean() && hasField(test.rpc("isolation"), "lastReview"),
+          "authorized release was not retained across restart");
+}
+
+void ipcBoundary(Fixture& test) {
+    test.expectedError("Unsupported", [&] { test.rpc("intent", Json::object({{"index", 0}})); });
+    test.expectedError("Disconnected", [&] {
+        auto invalid = request("ping");
+        invalid["v"] = 99;
+        call(test.scope_, invalid);
+    });
+    HANDLE current = nullptr;
+    win(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &current) != FALSE, "test token");
+    Handle own(current);
+    HANDLE duplicate = nullptr;
+    win(DuplicateTokenEx(own.get(), TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT, nullptr,
+        SecurityImpersonation, TokenImpersonation, &duplicate) != FALSE, "duplicate test token");
+    Handle limited(duplicate);
+    PSID sid = nullptr;
+    win(ConvertStringSidToSidW(L"S-1-16-4096", &sid) != FALSE, "low test integrity SID");
+    TOKEN_MANDATORY_LABEL label{};
+    label.Label.Attributes = SE_GROUP_INTEGRITY;
+    label.Label.Sid = sid;
+    const BOOL changed = SetTokenInformation(limited.get(), TokenIntegrityLevel, &label,
+                                              sizeof(label) + GetLengthSid(sid));
+    LocalFree(sid);
+    win(changed != FALSE, "set low integrity on disposable test token");
+    win(SetThreadToken(nullptr, limited.get()) != FALSE, "use limited test token");
+    bool denied = false;
+    std::string unexpected;
+    try { test.rpc("ping"); }
+    catch (const Error& error) {
+        denied = error.code == "AccessDenied" || error.code == "Disconnected";
+        if (!denied) unexpected = error.what();
+    } catch (const std::exception& error) { unexpected = error.what(); }
+    win(RevertToSelf() != FALSE, "revert limited test token");
+    check(denied, ("integrity-mismatched client not denied: " + unexpected).c_str());
+    check(!test.rpc("ping").at("busy").boolean(), "invalid protocol affected authenticated service");
+    test.stopAgent();
+    auto wrongImage = Pipe::listen(test.scope_.pipe(), test.scope_);
+    test.expectedError("AccessDenied", [&] { test.rpc("ping"); });
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -487,6 +680,11 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"worker-crash") recovery(test, false);
         else if (name == L"agent-restart") recovery(test, true);
         else if (name == L"cleanup-isolation") cleanupFailure(test);
+        else if (name == L"verification-policy") verificationPolicy(test);
+        else if (name == L"reconnect-submission") reconnectSubmission(test);
+        else if (name == L"history-retention") historyRetention(test);
+        else if (name == L"isolation-recovery") isolationRecovery(test);
+        else if (name == L"ipc-boundary") ipcBoundary(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;

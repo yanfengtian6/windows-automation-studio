@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cmath>
 
 namespace s1 {
 namespace {
@@ -9,7 +11,8 @@ namespace {
 constexpr std::array actions{"Invoke", "Click", "DoubleClick", "SetValue", "GetValue",
                              "Select", "Toggle", "SendKeys", "ActivateWindow", "ReadProperty"};
 constexpr std::array properties{"Name", "AutomationId", "ControlType", "ClassName", "ProcessId",
-                                "BoundingRectangle", "IsEnabled", "IsOffscreen", "Value", "Patterns"};
+                                "BoundingRectangle", "IsEnabled", "IsOffscreen", "Value", "Patterns",
+                                "ToggleState", "SelectionState", "LocalizedControlType"};
 
 void validateSelector(const Json& selector) {
     require(!selector.fields().empty(), "InvalidRule", "selector must have a predicate");
@@ -20,12 +23,38 @@ void validateSelector(const Json& selector) {
     }
 }
 
+std::string comparison(const Json& rule) {
+    return hasField(rule, "comparison") ? textField(rule, "comparison", 16) : "Equal";
+}
+
+bool comparable(const Json& a, const Json& b) {
+    return (a.isBool() && b.isBool()) || (a.isString() && b.isString()) || (a.isNumber() && b.isNumber());
+}
+
+bool sameValue(const Json& a, const Json& b) {
+    if (a == b) return true;
+    if (!a.isNumber() || !b.isNumber() || a.isInteger() == b.isInteger()) return false;
+    const auto integer = a.isInteger() ? a.number() : b.number();
+    return integer >= -9007199254740991LL && integer <= 9007199254740991LL && a.real() == b.real();
+}
+
+bool numeric(const Json& value, double& result) {
+    if (value.isNumber()) {
+        result = value.real();
+        return std::isfinite(result);
+    }
+    if (!value.isString() || value.string().empty()) return false;
+    const auto& text = value.string();
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && std::isfinite(result);
+}
+
+} // namespace
+
 void validateProperty(const Json& item) {
     const auto name = textField(item, "property", 32);
     require(std::find(properties.begin(), properties.end(), name) != properties.end(), "InvalidField", "unknown property");
 }
-
-} // namespace
 
 void validateRule(const Json& rule) {
     version(rule);
@@ -44,6 +73,96 @@ bool mutates(std::string_view action) {
 }
 
 bool dispatches(std::string_view action) { return action != "GetValue" && action != "ReadProperty"; }
+
+bool settingsOnly(const Json& plan) {
+    bool setting = false;
+    for (const auto& step : plan.at("steps").items()) {
+        const auto& action = step.at("action").string();
+        if (mutates(action) && action != "SetValue") return false;
+        setting |= action == "SetValue";
+    }
+    return setting;
+}
+
+bool requiresTransition(const Json& plan) {
+    for (const auto& step : plan.at("steps").items()) {
+        const auto& action = step.at("action").string();
+        if (mutates(action) && action != "SetValue") return true;
+    }
+    return false;
+}
+
+bool changeVerification(const Json& rule) {
+    return (hasField(rule, "mode") && rule.at("mode").string() == "Change") || comparison(rule) == "Changed";
+}
+
+bool skipSatisfied(const Json& rule) { return hasField(rule, "allowSatisfied") && rule.at("allowSatisfied").boolean(); }
+
+void validateVerificationRule(const Json& rule) {
+    for (const auto& [key, value] : rule.fields())
+        require(key == "rule" || key == "property" || key == "expected" || key == "waitMs" ||
+                key == "comparison" || key == "mode" || key == "allowSatisfied",
+                "InvalidTask", "unexpected verification field");
+    validateRule(rule.at("rule"));
+    validateProperty(rule);
+    intField(rule, "waitMs", 100, 5000);
+    if (const auto mode = rule.find("mode"))
+        require(*mode == Json("Target") || *mode == Json("Change"), "InvalidField", "unknown verification mode");
+    const auto compare = comparison(rule);
+    if (compare == "Changed") {
+        require(!hasField(rule, "expected") && (!hasField(rule, "mode") || rule.at("mode") == Json("Change")),
+                "InvalidField", "Changed uses a baseline and no expected operand");
+    } else if (compare == "Range") {
+        const auto& bounds = rule.at("expected").items();
+        require(bounds.size() == 2 && bounds[0].isNumber() && bounds[1].isNumber() &&
+                bounds[0].real() <= bounds[1].real(), "InvalidField", "range requires two ordered numbers");
+    } else {
+        require(compare == "Equal" || compare == "NotEqual" || compare == "Contains",
+                "InvalidField", "unknown comparison");
+        const auto& expected = rule.at("expected");
+        if (expected.isString()) textField(rule, "expected", 1024, compare != "Contains");
+        else require(compare != "Contains" && (expected.isBool() || expected.isNumber()),
+                     "InvalidField", "invalid verification operand");
+    }
+    require(!skipSatisfied(rule) || !changeVerification(rule), "InvalidField", "change verification cannot skip work");
+}
+
+const Json* observationValue(const Json& observation) {
+    return !observation.null() && observation.at("status") == Json("Available") ? &observation.at("value") : nullptr;
+}
+
+Match compareObservation(const Json& rule, const Json& observation) {
+    const auto actual = observationValue(observation);
+    if (!actual) return Match::Unknown;
+    const auto compare = comparison(rule);
+    if (compare == "Changed") return Match::Yes;
+    const auto& expected = rule.at("expected");
+    if (compare == "Range") {
+        double value = 0;
+        if (!numeric(*actual, value)) return Match::Unknown;
+        const auto& limits = expected.items();
+        return value >= limits[0].real() && value <= limits[1].real() ? Match::Yes : Match::No;
+    }
+    if (!comparable(*actual, expected)) return Match::Unknown;
+    if (compare == "Contains")
+        return actual->isString() && actual->string().find(expected.string()) != std::string::npos ? Match::Yes : Match::No;
+    const bool equal = sameValue(*actual, expected);
+    return (compare == "Equal" ? equal : !equal) ? Match::Yes : Match::No;
+}
+
+Json verificationEvidence(const Json& rule, const Json& before, const Json& after, bool needsChange, bool skipped) {
+    const auto prior = observationValue(before);
+    const auto current = observationValue(after);
+    const bool changed = prior && current && comparable(*prior, *current) && !sameValue(*prior, *current);
+    const auto match = compareObservation(rule, after);
+    const bool enough = !(needsChange || changeVerification(rule)) || changed;
+    const char* status = !enough || match == Match::Unknown ? "Unknown" : match == Match::Yes ? "Passed" : "Failed";
+    return Json::object({{"status", status}, {"property", rule.at("property")}, {"before", before}, {"after", after},
+        {"actual", after}, {"mode", changeVerification(rule) ? "Change" : "Target"}, {"comparison", comparison(rule)},
+        {"transitionRequired", needsChange || changeVerification(rule)},
+        {"expected", hasField(rule, "expected") ? rule.at("expected") : Json{}},
+        {"outcome", skipped ? "AlreadySatisfied" : "Observed"}, {"source", "UIA"}});
+}
 
 void validateTask(const Json& plan) {
     require(plan.fields().size() <= 4, "InvalidTask", "too many task fields");
@@ -67,11 +186,9 @@ void validateTask(const Json& plan) {
         needsVerification |= mutates(action);
     }
     if (const auto verification = plan.find("verify")) {
-        require(verification->fields().size() == 4, "InvalidTask", "unexpected verification fields");
-        validateRule(verification->at("rule"));
-        validateProperty(*verification);
-        textField(*verification, "expected", 1024, true);
-        intField(*verification, "waitMs", 100, 5000);
+        validateVerificationRule(*verification);
+        require(!skipSatisfied(*verification) || settingsOnly(plan), "InvalidTask",
+                "only explicit idempotent SetValue tasks can skip as already satisfied");
     } else {
         require(!needsVerification, "VerificationRequired", "a side-effecting task needs an independent readback");
     }

@@ -38,6 +38,29 @@ std::vector<std::byte> tokenInfo(HANDLE handle, TOKEN_INFORMATION_CLASS type) {
     return result;
 }
 
+DWORD integrity(HANDLE handle) {
+    const auto info = tokenInfo(handle, TokenIntegrityLevel);
+    const auto sid = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(info.data())->Label.Sid;
+    const auto count = *GetSidSubAuthorityCount(sid);
+    check(count > 0, "integrity SID");
+    return *GetSidSubAuthority(sid, count - 1);
+}
+
+bool tokenMatches(HANDLE own, HANDLE other, bool exact) {
+    const auto ownSid = tokenInfo(own, TokenUser);
+    const auto otherSid = tokenInfo(other, TokenUser);
+    if (!EqualSid(reinterpret_cast<const TOKEN_USER*>(ownSid.data())->User.Sid,
+                  reinterpret_cast<const TOKEN_USER*>(otherSid.data())->User.Sid)) return false;
+    if (!exact) return integrity(other) <= integrity(own);
+    if (integrity(other) != integrity(own) || tokenInfo(own, TokenSessionId) != tokenInfo(other, TokenSessionId))
+        return false;
+    const auto ownStatistics = tokenInfo(own, TokenStatistics);
+    const auto otherStatistics = tokenInfo(other, TokenStatistics);
+    const auto& a = reinterpret_cast<const TOKEN_STATISTICS*>(ownStatistics.data())->AuthenticationId;
+    const auto& b = reinterpret_cast<const TOKEN_STATISTICS*>(otherStatistics.data())->AuthenticationId;
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
 struct CloseInputDesktop {
     void operator()(HDESK desktop) const noexcept { CloseDesktop(desktop); }
 };
@@ -155,23 +178,42 @@ bool activeDesktop() {
     } catch (...) { return false; }
 }
 
-bool sameUserAtAllowedIntegrity(HANDLE process) {
+bool sameUserAtAllowedIntegrity(HANDLE process, bool exact) {
     try {
         const auto own = token(GetCurrentProcess());
         const auto other = token(process);
-        const auto ownSid = tokenInfo(own.get(), TokenUser);
-        const auto otherSid = tokenInfo(other.get(), TokenUser);
-        if (!EqualSid(reinterpret_cast<const TOKEN_USER*>(ownSid.data())->User.Sid,
-                      reinterpret_cast<const TOKEN_USER*>(otherSid.data())->User.Sid)) return false;
-        const auto integrity = [](HANDLE handle) {
-            const auto info = tokenInfo(handle, TokenIntegrityLevel);
-            const auto sid = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(info.data())->Label.Sid;
-            const auto count = *GetSidSubAuthorityCount(sid);
-            check(count > 0, "integrity SID");
-            return *GetSidSubAuthority(sid, count - 1);
-        };
-        return integrity(other.get()) <= integrity(own.get());
+        return tokenMatches(own.get(), other.get(), exact);
     } catch (...) { return false; }
+}
+
+void checkPipeClient(HANDLE pipe) {
+    const auto own = token(GetCurrentProcess());
+    require(ImpersonateNamedPipeClient(pipe) != FALSE, "AccessDenied", "cannot identify the connecting pipe token");
+    HANDLE identity = nullptr;
+    const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &identity);
+    if (!RevertToSelf()) {
+        TerminateProcess(GetCurrentProcess(), 98);
+        std::abort();
+    }
+    Handle client(identity);
+    require(opened && tokenMatches(own.get(), client.get(), true),
+            "AccessDenied", "pipe token differs in user, logon session or integrity");
+}
+
+DWORD verifyAgentServer(const Scope& scope, HANDLE pipe) {
+    ULONG session = 0, pid = 0;
+    DWORD flags = 0;
+    require(GetNamedPipeInfo(pipe, &flags, nullptr, nullptr, nullptr) && !(flags & PIPE_SERVER_END) &&
+            GetNamedPipeServerSessionId(pipe, &session) && session == scope.session &&
+            GetNamedPipeServerProcessId(pipe, &pid), "AccessDenied", "unexpected named pipe server session or direction");
+    const Handle endpoint(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    wchar_t image[1024]{};
+    DWORD length = ARRAYSIZE(image);
+    require(endpoint && sameUserAtAllowedIntegrity(endpoint.get(), true) &&
+            QueryFullProcessImageNameW(endpoint.get(), 0, image, &length) &&
+            _wcsicmp(image, platform::sibling(L"AutomationAgent.exe").c_str()) == 0,
+            "AccessDenied", "named pipe server is not the matching Agent installation");
+    return pid;
 }
 
 std::string fileRead(const std::wstring& path, bool missingAllowed) {
@@ -299,25 +341,15 @@ Json Pipe::receive(ULONGLONG end, HANDLE cancel, HANDLE targetProcess) {
 Json call(const Scope& scope, const Json& message, DWORD budget, bool delegateForeground) {
     const auto end = deadline(budget);
     auto channel = Pipe::open(scope.pipe(), budget);
-    ULONG session = 0;
-    win(GetNamedPipeServerSessionId(channel.get(), &session) != FALSE, "identify pipe server session");
-    require(session == scope.session, "AccessDenied", "unexpected Agent session");
+    const DWORD server = verifyAgentServer(scope, channel.get());
     if (delegateForeground) {
-        ULONG server = 0;
         DWORD foreground = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-        if (foreground == GetCurrentProcessId() && GetNamedPipeServerProcessId(channel.get(), &server)) {
-            const Handle endpoint(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, server));
-            wchar_t image[1024]{};
-            DWORD length = ARRAYSIZE(image);
-            if (endpoint && QueryFullProcessImageNameW(endpoint.get(), 0, image, &length) &&
-                _wcsicmp(image, platform::sibling(L"AutomationAgent.exe").c_str()) == 0)
-                AllowSetForegroundWindow(server);
-        }
+        if (foreground == GetCurrentProcessId()) AllowSetForegroundWindow(server);
     }
     channel.send(message, end);
     auto reply = channel.receive(end);
-    if (!reply.at("ok").boolean()) throw Error(reply.at("code").string(), reply.at("message").string());
+    if (!reply.at("ok").boolean()) throw Rejected(reply.at("code").string(), reply.at("message").string());
     return reply.at("data");
 }
 

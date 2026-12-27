@@ -187,7 +187,8 @@ struct Node {
 
 class Studio {
 public:
-    Studio(Scope scope, std::wstring resources) : scope_(std::move(scope)), resourcesPath_(std::move(resources)) {}
+    Studio(Scope scope, std::wstring resources, bool isolated)
+        : scope_(std::move(scope)), resourcesPath_(std::move(resources)), isolated_(isolated) {}
 
     LRESULT handle(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
         switch (message) {
@@ -306,10 +307,23 @@ private:
         edit(valueId, L"参数 / 要读取的属性名");
         combo(applyResource);
         combo(verifyResource);
-        edit(expectedValue, L"预期生效值 (Value)");
+        edit(expectedValue, L"预期值或 [最小值, 最大值]");
+        combo(verifyProperty);
+        comboAdd(verifyProperty, L"Value");
+        setCombo(verifyProperty, 0);
+        combo(compareMode);
+        for (auto text : {L"Equal", L"NotEqual", L"Contains", L"Range", L"Changed"}) comboAdd(compareMode, text);
+        setCombo(compareMode, 0);
+        add(requireChange, L"BUTTON", L"要求状态变化", BS_AUTOCHECKBOX | WS_TABSTOP);
+        add(allowSatisfied, L"BUTTON", L"已满足则跳过设置", BS_AUTOCHECKBOX | WS_TABSTOP);
         add(activateFirst, L"BUTTON", L"先激活目标窗口", BS_AUTOCHECKBOX | WS_TABSTOP);
         button(run, L"提交任务");
         add(footer, L"STATIC", L"日志与执行结果", SS_LEFT);
+        edit(recoveryText, L"任务 ID 或隔离复核原因");
+        button(history, L"查任务");
+        button(isolation, L"查看隔离");
+        button(releaseIsolation, L"复核解除");
+        button(retryOriginal, L"重发原请求");
         edit(logBox, nullptr, ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL);
         font();
         try {
@@ -324,14 +338,24 @@ private:
                 }
             }
         } catch (const std::exception& error) { log(L"读取元素资源失败  " + wide(error.what())); }
+        try {
+            pending_ = savedSubmission();
+            if (!pending_.null()) {
+                activeTask_ = pending_.at("args").at("id").string();
+                log(L"恢复待确认任务 " + wide(activeTask_));
+            }
+        } catch (const std::exception& error) {
+            pendingBlocked_ = true;
+            log(L"提交记录无法恢复，需人工复核  " + wide(error.what()));
+        }
         populateResources();
         updateActions();
         background_.start(window_);
         SetTimer(window_, tickTimer, 240, nullptr);
         const auto scope = scope_;
-        background_.post([scope] {
+        background_.post([scope, isolated = isolated_] {
             try { return call(scope, request("ping"), 250); }
-            catch (const Error& error) { if (error.code != "AgentUnavailable") throw; }
+            catch (const Error& error) { if (error.code != "AgentUnavailable" || isolated) throw; }
             platform::create(platform::sibling(L"AutomationAgent.exe"), L"", CREATE_NO_WINDOW);
             return call(scope, request("ping"), 3200);
         }, [this](Json data, const std::string& error) {
@@ -351,7 +375,7 @@ private:
         font_ = font;
     }
     void layout() {
-        if (controls_.size() < 26) return;
+        if (controls_.find(logBox) == controls_.end()) return;
         RECT area{};
         GetClientRect(window_, &area);
         const auto dpi = windowDpi(window_);
@@ -362,7 +386,7 @@ private:
                        MulDiv(std::max(size, 1), dpi, 96), TRUE);
         };
         const int left = w * 43 / 100, x = left + 20, right = w - x - 12;
-        const int bottom = height - 138, detailHeight = std::max(95, bottom - 235);
+        const int bottom = height - 138, detailHeight = std::max(85, bottom - 265);
         for (int i = 0; i < 5; ++i) put(refresh + i, 12 + i * 106, 10, 98, 29);
         put(header, 551, 14, w - 565, 24);
         put(windowSearch, 12, 48, left - 82, 25); put(enabledOnly, left - 62, 48, 73, 25);
@@ -380,9 +404,19 @@ private:
         put(actionId, x, row + 87, 124, 225); put(valueId, x + 130, row + 87, right - 130, 25);
         const int third = (right - 12) / 3;
         put(applyResource, x, row + 117, third, 200); put(verifyResource, x + third + 6, row + 117, third, 200);
-        put(expectedValue, x + third * 2 + 12, row + 117, third, 25); put(run, x + right - 98, row + 146, 98, 28);
-        put(activateFirst, x, row + 146, 170, 28);
-        put(footer, 12, bottom + 5, w - 24, 23);
+        put(expectedValue, x + third * 2 + 12, row + 117, third, 25);
+        put(verifyProperty, x, row + 146, third, 170);
+        put(compareMode, x + third + 6, row + 146, third, 170);
+        put(requireChange, x + third * 2 + 12, row + 146, third, 25);
+        put(activateFirst, x, row + 173, third, 28);
+        put(allowSatisfied, x + third + 6, row + 173, third + 10, 28);
+        put(run, x + right - 98, row + 173, 98, 28);
+        put(footer, 12, bottom + 8, 120, 23);
+        put(recoveryText, 138, bottom + 2, w - 554, 25);
+        put(history, w - 408, bottom + 2, 86, 25);
+        put(isolation, w - 316, bottom + 2, 91, 25);
+        put(releaseIsolation, w - 219, bottom + 2, 91, 25);
+        put(retryOriginal, w - 122, bottom + 2, 110, 25);
         put(logBox, 12, bottom + 30, w - 24, height - bottom - 40);
     }
     void rpc(Json requestData, Completion done, bool delegateForeground = false) {
@@ -440,7 +474,9 @@ private:
                 return terminal(record.at("status").string());
             }), "TimedOut", "inspection status deadline");
             require(record.at("status").string() == "Succeeded", "InspectionFailed", record.at("reason").string().c_str());
-            return record.at("data");
+            auto output = record.at("data");
+            if (args.at("plan").at("mode") == Json("review")) output["probe"] = id;
+            return output;
         }, [this, revision, done = std::move(done)](Json data, std::string error) {
             if (revision == revision_) done(std::move(data), std::move(error));
         });
@@ -619,9 +655,85 @@ private:
                 if (action == "Toggle") supported = has("Toggle");
             }
         }
-        EnableWindow(h(run), supported && activeTask_.empty() && lease_.empty() && !submitting_);
+        EnableWindow(h(run), supported && activeTask_.empty() && lease_.empty() && !submitting_ && !pendingBlocked_);
         EnableWindow(h(stop), !activeTask_.empty());
+        EnableWindow(h(retryOriginal), !pending_.null() && statusMissing_ && !submitting_);
         EnableWindow(h(activateFirst), action == "Click" || action == "DoubleClick" || action == "SendKeys");
+    }
+    std::wstring pendingPath() const { return resourcesPath_ + L".pending.json"; }
+    Json savedSubmission() const {
+        const auto bytes = fileRead(pendingPath(), true);
+        if (bytes.empty()) return {};
+        const auto saved = Json::parse(bytes);
+        version(saved);
+        const auto& item = saved.at("pending");
+        if (!item.null()) {
+            version(item);
+            require(item.at("op") == Json("submit") || item.at("op") == Json("submit-workflow"),
+                    "Storage", "invalid saved submission");
+            require(validId(textField(item.at("args"), "id", 50)), "Storage", "invalid saved request identifier");
+        }
+        return item;
+    }
+    void saveSubmission(const Json& envelope) {
+        const Handle lock(CreateMutexW(nullptr, FALSE, (scope_.mutex() + L".StudioSubmission").c_str()));
+        require(lock != nullptr, "Storage", "cannot protect Studio submission record");
+        const auto acquired = WaitForSingleObject(lock.get(), 350);
+        require(acquired == WAIT_OBJECT_0 || acquired == WAIT_ABANDONED, "Busy", "another Studio is saving a task");
+        struct Release { HANDLE mutex; ~Release() { ReleaseMutex(mutex); } } ownership{lock.get()};
+        const auto current = savedSubmission();
+        if (!current.null()) require(current == (envelope.null() ? pending_ : envelope), "Busy",
+                                     "another Studio has an unresolved submission");
+        writeAtomic(pendingPath(), Json::object({{"v", 1}, {"pending", envelope}}).dump());
+        pending_ = envelope;
+    }
+    void beginSubmission(Json envelope, bool delegateForeground) {
+        require(!pendingBlocked_ && !submitting_ && (activeTask_.empty() || envelope == pending_),
+                "Busy", "resolve the original submission first");
+        saveSubmission(envelope);
+        activeTask_ = pending_.at("args").at("id").string();
+        submitting_ = true;
+        statusMissing_ = false;
+        updateActions();
+        const auto scope = scope_;
+        background_.post([scope, envelope, delegateForeground] {
+            try { return Json::object({{"record", call(scope, envelope, 2000, delegateForeground)}}); }
+            catch (const Rejected& error) {
+                const auto& code = error.code;
+                if (code == "Busy" || code == "Quarantined" || code == "InvalidTask" ||
+                    code == "InvalidField" || code == "InvalidRule" || code == "WindowStale" ||
+                    code == "VerificationRequired" || code == "AccessDenied" || code == "Unsupported")
+                    return Json::object({{"rejected", error.what()}});
+                throw;
+            }
+        }, [this](Json data, const std::string& error) {
+            submitting_ = false;
+            if (!error.empty()) log(L"提交结果未知，保留原任务 " + wide(activeTask_));
+            else if (const auto rejected = data.find("rejected")) {
+                log(L"提交被明确拒绝  " + wide(rejected->string()));
+                saveSubmission(Json{});
+                activeTask_.clear();
+            } else {
+                log(L"Agent 已受理 " + wide(activeTask_));
+                taskState(data.at("record"));
+            }
+            updateActions();
+        });
+    }
+    void verificationChoices() {
+        const auto name = comboText(verifyResource);
+        const auto found = resources_.find(utf8(name));
+        SendMessageW(h(verifyProperty), CB_RESETCONTENT, 0, 0);
+        if (found == resources_.end() || target_.empty()) return;
+        inspect("locate", Json::object({{"rule", found->second}}), [this, name](Json data, const std::string& error) {
+            if (name != comboText(verifyResource)) return;
+            if (!error.empty()) { log(L"验证元素不可用 " + wide(error)); return; }
+            const auto& properties = data.at("trail").items().back().at("properties");
+            for (const auto* key : {"Value", "Name", "IsEnabled", "IsOffscreen", "ToggleState", "SelectionState",
+                                    "LocalizedControlType", "AutomationId", "ClassName", "ControlType", "ProcessId"})
+                if (observationValue(properties.at(key))) comboAdd(verifyProperty, wide(key));
+            setCombo(verifyProperty, 0);
+        });
     }
     void submit() {
         require(!target_.empty() && activeTask_.empty() && !submitting_, "Busy", "select a target and wait for active task");
@@ -644,35 +756,30 @@ private:
             steps.items().push_back(Json::object({{"action", "Invoke"}, {"rule", resources_.at(utf8(comboText(applyResource)))}}));
         auto plan = Json::object({{"target", target_}, {"steps", std::move(steps)}, {"timeoutMs", 8000}});
         if (SendMessageW(h(verifyResource), CB_GETCURSEL, 0, 0) > 0) {
-            plan["verify"] = Json::object({{"rule", resources_.at(utf8(comboText(verifyResource)))}, {"property", "Value"},
-                {"expected", utf8(controlText(h(expectedValue)))}, {"waitMs", 2000}});
+            const auto property = utf8(comboText(verifyProperty));
+            const auto compare = utf8(comboText(compareMode));
+            const auto value = utf8(controlText(h(expectedValue)));
+            auto verification = Json::object({{"rule", resources_.at(utf8(comboText(verifyResource)))},
+                {"property", property}, {"comparison", compare}, {"waitMs", 2000},
+                {"mode", compare == "Changed" || SendMessageW(h(requireChange), BM_GETCHECK, 0, 0) == BST_CHECKED
+                             ? "Change" : "Target"},
+                {"allowSatisfied", SendMessageW(h(allowSatisfied), BM_GETCHECK, 0, 0) == BST_CHECKED}});
+            if (compare != "Changed") {
+                const bool typed = compare == "Range" || property == "IsEnabled" || property == "IsOffscreen" ||
+                    property == "SelectionState" || property == "ControlType" || property == "ProcessId";
+                verification["expected"] = typed ? Json::parse(value) : Json(value);
+            }
+            plan["verify"] = std::move(verification);
         }
         validateTask(plan);
-        const auto id = utf8(uniqueName());
-        submitting_ = true;
-        updateActions();
-        rpc(request("submit", Json::object({{"id", id}, {"plan", std::move(plan)}})),
-            [this, id](Json result, const std::string& error) {
-                if (!error.empty()) {
-                    log(L"提交响应缺失或被拒绝  " + wide(error) + L"  任务 " + wide(id));
-                    // Query by the original identifier; never submit the action again.
-                    rpc(request("status", Json::object({{"id", id}})), [this, id](Json status, const std::string& failure) {
-                        submitting_ = false;
-                        if (failure.empty()) { activeTask_ = id; taskState(status); }
-                        updateActions();
-                    });
-                } else {
-                    submitting_ = false;
-                    activeTask_ = id;
-                    taskState(result);
-                }
-                updateActions();
-            }, activate || action == "ActivateWindow");
+        beginSubmission(request("submit", Json::object({{"id", utf8(uniqueName())}, {"plan", std::move(plan)}})),
+                        activate || action == "ActivateWindow");
     }
     void taskState(const Json& record) {
         const auto state = record.at("status").string();
         const auto id = record.at("id").string();
         const auto label = state + " · " + id;
+        statusMissing_ = false;
         if (label != lastState_) log(L"任务 " + wide(label));
         lastState_ = label;
         set(header, L"Agent 已连接   ·   Worker " +
@@ -684,6 +791,7 @@ private:
             if (const auto reason = record.find("reason"); reason && !reason->string().empty())
                 log(L"结果 " + wide(reason->string()));
             log(L"验证 " + wide(record.at("verification").dump()));
+            if (!pending_.null()) saveSubmission(Json{});
             activeTask_.clear();
             updateActions();
         }
@@ -757,22 +865,70 @@ private:
                     });
             }
         }
-        if (!activeTask_.empty() && !statusPending_) {
+        if (!activeTask_.empty() && !statusPending_ && !submitting_ && GetTickCount64() >= nextStatus_) {
             statusPending_ = true;
             const auto id = activeTask_;
-            rpc(request("status", Json::object({{"id", id}})), [this, id](Json data, const std::string& error) {
+            const auto scope = scope_;
+            background_.post([scope, id] {
+                try { return Json::object({{"record", call(scope, request("status", Json::object({{"id", id}})))}}); }
+                catch (const Rejected& error) {
+                    if (error.code != "NotFound") throw;
+                    return Json::object({{"missing", true}});
+                }
+            }, [this, id](Json data, const std::string& error) {
                 statusPending_ = false;
                 if (id != activeTask_) return;
-                if (error.empty()) taskState(data);
-                else set(header, L"Agent 状态不可用   ·   保留任务 ID");
+                statusMissing_ = error.empty() && hasField(data, "missing");
+                if (error.empty() && !statusMissing_) taskState(data.at("record"));
+                else {
+                    nextStatus_ = deadline(950);
+                    set(header, (statusMissing_ ? L"Agent 尚未找到原请求  " : L"连接待恢复  ") + wide(id));
+                    updateActions();
+                }
             });
         }
+    }
+    void reviewIsolation() {
+        const auto reason = utf8(controlText(h(recoveryText)));
+        require(!reason.empty() && reason.size() <= 512, "InvalidField", "enter a review reason");
+        const int answer = MessageBoxW(window_, L"先确认没有遗留输入。选“是”读取当前控件的验证属性，"
+            L"选“否”表示目标外部业务状态已经人工核实。选“取消”保留隔离。",
+            L"复核桌面资源", MB_YESNOCANCEL | MB_DEFBUTTON3 | MB_ICONWARNING);
+        if (answer == IDCANCEL) return;
+        auto review = Json::object({{"reason", reason}, {"inputConfirmed", true}});
+        if (answer == IDYES) {
+            auto rule = Json::parse(utf8(controlText(h(ruleBox))));
+            validateRule(rule);
+            const auto property = textField(Json::object({{"property", utf8(comboText(verifyProperty))}}), "property", 32);
+            inspect("review", Json::object({{"rule", std::move(rule)}, {"property", property}}),
+                [this, review](Json result, const std::string& error) mutable {
+                    if (!error.empty() || !observationValue(result)) {
+                        log(L"隔离未解除，读取结果不可用  " + wide(error));
+                        return;
+                    }
+                    const auto confirm = L"已回读 " + shown(result.at("value")) + L"。确认该状态符合现场安全要求？";
+                    if (MessageBoxW(window_, confirm.c_str(), L"确认回读证据", MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
+                    review["probe"] = result.at("probe");
+                    releaseReview(std::move(review));
+                });
+        } else if (answer == IDNO) {
+            review["targetConfirmed"] = true;
+            releaseReview(std::move(review));
+        }
+    }
+    void releaseReview(Json review) {
+        rpc(request("release-isolation", std::move(review)), [this](Json data, const std::string& error) {
+            if (error.empty()) log(L"隔离已解除，复核编号 " + shown(data.at("id")));
+            else log(L"隔离未解除  " + wide(error));
+            rpc(request("ping"), [this](Json status, const std::string& fail) { if (fail.empty()) agentState(status); });
+        });
     }
     void command(int id, int event) {
         if (controls_.find(footer) == controls_.end() || controls_.find(logBox) == controls_.end()) return;
         if (id == windows && event == LBN_SELCHANGE) selectTarget();
         else if ((id == windowSearch && event == EN_CHANGE) || id == enabledOnly) filterWindows();
         else if (id == actionId && event == CBN_SELCHANGE) updateActions();
+        else if (id == verifyResource && event == CBN_SELCHANGE) verificationChoices();
         else if (id == resourceList && event == CBN_SELCHANGE && SendMessageW(h(resourceList), CB_GETCURSEL, 0, 0) > 0) {
             const auto name = comboText(resourceList);
             const auto rule = resources_.at(utf8(name));
@@ -825,6 +981,29 @@ private:
                 });
                 break;
             case run: submit(); break;
+            case history:
+                rpc(request("status", Json::object({{"id", utf8(controlText(h(recoveryText)))}})),
+                    [this](Json data, const std::string& error) {
+                        if (!error.empty()) { log(wide(error)); return; }
+                        log(L"任务 " + shown(data.at("id")) + L"  " + shown(data.at("status")) +
+                            L"  业务 " + shown(data.at("business")) + L"  资源 " + shown(data.at("resource")));
+                        log(L"验证 " + wide(data.at("verification").dump()));
+                    });
+                break;
+            case isolation:
+                rpc(request("isolation"), [this](Json data, const std::string& error) {
+                    if (!error.empty()) { log(wide(error)); return; }
+                    if (data.at("holds").items().empty()) log(L"桌面资源可用");
+                    for (const auto& hold : data.at("holds").items())
+                        log(L"隔离 " + shown(hold.at("id")) + L"  " + shown(hold.at("reason")) +
+                            L"  业务 " + shown(hold.at("business")) + L"  清理 " + shown(hold.at("cleanup")) +
+                            L"  Worker " + shown(hold.at("workerState")));
+                });
+                break;
+            case releaseIsolation: reviewIsolation(); break;
+            case retryOriginal:
+                if (statusMissing_ && !pending_.null()) beginSubmission(pending_, false);
+                break;
             case stop:
                 if (!activeTask_.empty()) {
                     const auto task = activeTask_;
@@ -842,6 +1021,7 @@ private:
 
     Scope scope_;
     std::wstring resourcesPath_;
+    bool isolated_;
     HWND window_ = nullptr;
     HFONT font_ = nullptr;
     std::map<int, HWND> controls_;
@@ -850,12 +1030,14 @@ private:
     HTREEITEM root_ = nullptr;
     Json rows_ = Json::array();
     Json path_ = Json::array(), route_ = Json::array(), picked_ = Json::array();
+    Json pending_;
     std::vector<std::string> windowIds_;
     std::string target_, lease_, activeTask_, lastState_;
     std::wstring log_;
     unsigned revision_ = 0;
     bool picking_ = false, highlighting_ = false, statusPending_ = false, submitting_ = false;
-    ULONGLONG showUntil_ = 0;
+    bool pendingBlocked_ = false, statusMissing_ = false;
+    ULONGLONG showUntil_ = 0, nextStatus_ = 0;
     Border outline_;
     Background background_;
 };
@@ -903,7 +1085,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
             s1::require(arg.empty(), "InvalidArgument", "unexpected Studio argument");
             elements = s1::userDirectory() + L"\\elements.json";
         }
-        s1::Studio application(s1::Scope(), std::move(elements));
+        s1::Studio application(s1::Scope(), std::move(elements), arg.substr(0, 15) == L"--test-profile ");
         const auto window = CreateWindowExW(0, studio.lpszClassName, L"Windows Automation Studio", WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT, CW_USEDEFAULT, 1500, 940, nullptr, nullptr, instance, &application);
         s0::win(window != nullptr, "create Studio window");

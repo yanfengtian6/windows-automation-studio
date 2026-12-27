@@ -96,8 +96,8 @@ inline Process create(const std::wstring& image, const std::wstring& arguments, 
 class ManagedProcess {
 public:
     ManagedProcess(const std::wstring& image, const std::wstring& arguments,
-                   std::vector<HANDLE> inherited = {}, bool forwardOutput = false)
-        : job_(s0::killJob()), process_(create(image, arguments, CREATE_SUSPENDED,
+                   std::vector<HANDLE> inherited = {}, bool forwardOutput = false, const wchar_t* jobName = nullptr)
+        : job_(s0::killJob(jobName)), process_(create(image, arguments, CREATE_SUSPENDED,
                                                std::move(inherited), forwardOutput)) {
         if (!AssignProcessToJobObject(job_.get(), process_.handle.get())) {
             const DWORD error = GetLastError();

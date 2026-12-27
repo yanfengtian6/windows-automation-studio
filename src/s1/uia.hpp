@@ -19,7 +19,8 @@ public:
     Json inspect(const Json& rule);
     Json inspectRef(const Json& route);
     Json runStep(const Json& step, const std::function<void()>& authorize);
-    Json verify(const Json& description);
+    Json observe(const Json& description);
+    Json verify(const Json& description, const Json& before, bool needsChange);
     void validateVerification(const Json& plan);
 
 private:
