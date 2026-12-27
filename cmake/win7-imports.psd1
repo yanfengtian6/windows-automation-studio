@@ -2,11 +2,13 @@
     # Reviewed import names are shared between x86 and x64; PE machine is checked separately.
     # References and scope of this list are recorded in docs/ROADMAP.md.
     'comctl32.dll' = 'InitCommonControlsEx'
-    'gdi32.dll' = 'CreateFontW DeleteObject GetDeviceCaps'
-    'ole32.dll' = 'CoCreateInstance CoInitializeEx CoUninitialize'
+    'advapi32.dll' = 'ConvertSidToStringSidW ConvertStringSecurityDescriptorToSecurityDescriptorW EqualSid GetSidSubAuthority GetSidSubAuthorityCount GetTokenInformation OpenProcessToken'
+    'gdi32.dll' = 'CombineRgn CreateFontW CreateRectRgn CreateSolidBrush DeleteObject GetDeviceCaps'
+    'ole32.dll' = 'CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize StringFromGUID2'
     'oleacc.dll' = 'AccessibleObjectFromWindow'
-    # SysAllocString, SysFreeString, SysStringLen, VariantClear
-    'oleaut32.dll' = '#2 #6 #7 #9'
+    # BSTR, VARIANT and SAFEARRAY exports used by the UIA clients.
+    'oleaut32.dll' = '#2 #4 #6 #7 #9 #16 #17 #19 #20 #25'
+    'shell32.dll' = 'SHGetFolderPathW'
     # Winsock 1 BSD socket exports plus WSAGetLastError, WSASetLastError, WSAStartup, WSACleanup.
     'ws2_32.dll' = '#1 #2 #3 #4 #6 #7 #8 #10 #13 #14 #16 #18 #19 #22 #23 #111 #112 #115 #116'
     'kernel32.dll' = @'
@@ -38,6 +40,9 @@ TryAcquireSRWLockExclusive UnhandledExceptionFilter UnmapViewOfFile VirtualProte
 WaitForSingleObject WaitForSingleObjectEx WaitForThreadpoolTimerCallbacks WaitNamedPipeW
 WakeAllConditionVariable WakeConditionVariable WideCharToMultiByte WriteConsoleW WriteFile
 InitializeProcThreadAttributeList DeleteProcThreadAttributeList UpdateProcThreadAttribute QueryInformationJobObject
+CreateDirectoryW CreateMutexW DeleteFileW FindFirstFileW GetFileAttributesW GetFileInformationByHandle
+GetNamedPipeClientProcessId GetNamedPipeClientSessionId GetNamedPipeServerProcessId GetNamedPipeServerSessionId
+GetProcessTimes GetSystemTime MoveFileExW ProcessIdToSessionId QueryFullProcessImageNameW SetEvent WaitForMultipleObjects
 '@
     'user32.dll' = @'
 AdjustWindowRectEx AllowSetForegroundWindow AppendMenuW CheckRadioButton ClientToScreen CloseDesktop
@@ -51,5 +56,8 @@ IsWindowVisible KillTimer LoadCursorW MessageBoxW MonitorFromWindow MoveWindow O
 PostQuitMessage RegisterClassW ReleaseDC ScreenToClient SendDlgItemMessageW SendInput SendMessageTimeoutW
 SendMessageW SetForegroundWindow SetMenu SetTimer SetWindowLongPtrW SetWindowLongW SetWindowPos
 SetWindowTextW ShowWindow TranslateAcceleratorW TranslateMessage UpdateWindow WaitForInputIdle WindowFromPoint
+BeginPaint CharLowerBuffW EnableWindow EndPaint EqualRect FillRect GetProcessWindowStation GetWindowTextLengthW
+GetWindowTextW IsDialogMessageW IsWindow PeekMessageW PostThreadMessageW RegisterHotKey SetCursorPos
+SetLayeredWindowAttributes SetWindowRgn SetWinEventHook ShowWindowAsync UnhookWinEvent UnregisterHotKey
 '@
 }

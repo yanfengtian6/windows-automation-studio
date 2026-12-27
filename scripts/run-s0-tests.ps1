@@ -111,6 +111,12 @@ function Invoke-S0Probe {
 
 if ($tools) { Add-S0Result 'S0-A' 'S0-01' 'environment' $null $null 'PASS' $null $null $null $null }
 else { Add-S0Result 'S0-A' 'S0-01' 'environment' $null $null 'FAIL' $environmentError $null $null $null }
+try {
+    & (Join-Path $S0Root 'tests\check-s0-acceptance.ps1') | Out-Host
+    Add-S0Result 'S0-A' 'S0-10' 'required-acceptance-policy' $null $null 'PASS' $null $null $null $null
+} catch {
+    Add-S0Result 'S0-A' 'S0-10' 'required-acceptance-policy' $null $null 'FAIL' $_.Exception.Message $null $null $null
+}
 
 foreach ($arch in $Architecture) {
     foreach ($config in $Configuration) {

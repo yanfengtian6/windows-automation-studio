@@ -3,6 +3,7 @@ $S0Toolset = '14.44.35207'
 $S0Sdk = '10.0.26100.0'
 
 function Get-RequiredAcceptance($Results) {
+    if (!$Results.Count) { return 'INCOMPLETE' }
     if ($Results | Where-Object Status -eq 'FAIL') { return 'FAIL' }
     if ($Results | Where-Object { $_.required -and $_.status -ne 'PASS' }) { return 'INCOMPLETE' }
     return 'PASS'

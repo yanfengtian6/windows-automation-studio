@@ -207,7 +207,7 @@ AI 作为辅助能力，不替代确定性执行引擎及安全权限管理。
 
 ## 11. 当前项目状态
 
-项目处于架构设计与技术验证阶段，尚未正式发布。
+项目已进入 S1 最小工具阶段，尚未正式发布。
 
 当前优先目标：
 
@@ -228,9 +228,34 @@ AI 作为辅助能力，不替代确定性执行引擎及安全权限管理。
 
 仅构建可分别运行 scripts/build-x86.ps1 和 scripts/build-x64.ps1。两者默认构建 Debug、Release。测试脚本支持 -Architecture、-Configuration、-NoBuild 和 -SkipInput。
 
-两个可执行文件位于 out/架构/配置/。可手动打开 AutomationMockTarget.exe 观察参数编辑值、生效值、延迟应用、运行结果、重复名称、菜单、对话框和模拟无响应。测试脚本从同目录启动 AutomationS0Probe.exe，为每个桌面用例创建独立模拟目标。执行输入测试期间请保持桌面空闲。多屏测试需要至少两个显示器，150% 测试需要 DPI 为 144 的显示器。
+S0 的两个可执行文件位于 out/架构/配置/。可手动打开 AutomationMockTarget.exe 观察参数编辑值、生效值、延迟应用、运行结果、重复名称、菜单、对话框和模拟无响应。测试脚本从同目录启动 AutomationS0Probe.exe，为每个桌面用例创建独立模拟目标。执行输入测试期间请保持桌面空闲。多屏测试需要至少两个显示器，150% 测试需要 DPI 为 144 的显示器。
 
 每次运行在 out/reports 下建立报告目录，保存 report.json、summary.txt、构建日志、探针输出和 PE 审查记录。运行结果区分 PASS、FAIL、NOT_RUN，Windows 7 静态检查和实机运行分别记录。S0 探针只处理合成数据，TCP 仅绑定回环地址。
+
+必测项目在报告中标记 required，未执行时验收结论为 INCOMPLETE，脚本返回 2。实际失败返回 1。使用 -NoBuild 或 -SkipInput 可复查子集，跳过的必测项仍会进入报告。Windows 7、Windows 10 实机及缺少设备时的多屏用例允许延期。
+
+### S1 最小工具
+
+在仓库根目录、已解锁的 Windows 11 桌面运行以下命令。使用 S0 的原工具链，默认构建 x86、x64 的 Debug 和 Release。自动化桌面验收使用 1920×1080、150% 缩放。
+
+    .\scripts\run-s1-tests.ps1
+    .\scripts\run-s0-tests.ps1
+
+S1 报告位于 out/s1-reports 下。它包含三进程集成用例、静态导入报告和合成任务快照。执行前关闭同一桌面已有的 Agent 实例，测试会启动和清理各自的 Agent、Worker、Studio 与模拟目标。
+
+#### 人工验收
+
+1. 从同一个 out/架构/配置/ 目录启动 AutomationMockTarget.exe 和 AutomationStudio.exe。Studio 自动连接或启动同目录的 AutomationAgent.exe，Agent 在执行或探测时启动 AutomationWorker.exe。
+2. 点击「刷新窗口」，输入 AutomationMockTarget 或 PID 筛选，再选择模拟目标。展开控件树。可按名称或 AutomationId 搜索，右侧显示当前控件的属性、读取状态和支持的模式。
+3. 点击「拾取控件」，把鼠标移到模拟目标的 Parameter 输入框上，按 F8 确认。按 Esc 可退出。点「高亮控件」核对边界，高亮会自动消失，也可再次点击关闭。
+4. 为输入框起名 Frequency 并点击「保存元素」。用控件树分别保存 Apply 按钮和只读 Applied value，命名为 Apply 与 Applied。
+5. 在已保存元素中选择 Frequency。动作选 SetValue，参数填 1575.42。选择 Apply 元素和独立验证元素 Applied，填写预期生效值 1575.42，点击「提交任务」。查看日志中的动作记录、验证以及实际生效值。
+6. 关闭并重启模拟目标。刷新窗口并选择新的进程实例，重新选择已保存的 Frequency、Apply 和 Applied，应用另一个值。旧窗口实例引用随重建或重启失效，持久化定位规则仍可在新实例上匹配。
+7. 可用定位规则 { "v": 1, "candidates": [[{ "name": "Duplicate", "type": 50000 }]] } 执行「验证规则」核对歧义拒绝。资源区可编辑规则、切换已保存元素或删除资源。
+
+Agent 的任务记录与 Studio 的元素资源分别保存于当前用户的 WindowsAutomationStudio 本地应用数据目录。正式任务可独立于 Studio 窗口运行。桌面资源遇到未知动作或清理失败会隔离，Agent 重启后沿用保守状态。S1 仅使用本地 Named Pipe。
+
+使用 Click、DoubleClick 或 SendKeys 时，可勾选「先激活目标窗口」。Studio 在用户发起操作时将前台权限委托给正式进程，最终能否切换前台仍由 Windows 决定。SendKeys 参数为 Unicode 文本。发送前会复核窗口、命中位置或焦点。
 
 ## 12. 安全与隐私
 

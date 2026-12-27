@@ -10,5 +10,6 @@ enum Control {
 
 inline constexpr wchar_t initialParameter[] = L"1";
 inline constexpr wchar_t testParameter[] = L"1575.42";
+inline constexpr unsigned rebuildWindow = 0x8000 + 19; // WM_APP private fixture message
 
 } // namespace mock

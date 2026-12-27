@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 
 $mandatory = [pscustomobject]@{ required = $true; status = 'PASS' }
 $deferred = [pscustomobject]@{ required = $false; status = 'NOT_RUN' }
+if ((Get-RequiredAcceptance @()) -ne 'INCOMPLETE') { throw 'An empty report passed acceptance.' }
 if ((Get-RequiredAcceptance @($mandatory, $deferred)) -ne 'PASS') { throw 'Deferred case blocked acceptance.' }
 $mandatory.status = 'NOT_RUN'
 if ((Get-RequiredAcceptance @($mandatory, $deferred)) -ne 'INCOMPLETE') { throw 'Missing required case passed.' }

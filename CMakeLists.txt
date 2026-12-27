@@ -16,16 +16,30 @@ add_executable(AutomationS0Probe
     src/probes/main.cpp src/probes/desktop.cpp src/probes/job.cpp
     src/probes/transport.cpp cmake/s0.rc)
 
-foreach(target IN ITEMS AutomationMockTarget AutomationS0Probe)
+add_library(AutomationS1Common STATIC
+    src/s1/json.cpp src/s1/local.cpp src/s1/schema.cpp src/s1/window.cpp)
+add_executable(AutomationAgent src/s1/agent.cpp cmake/s0.rc)
+add_executable(AutomationWorker src/s1/worker.cpp src/s1/uia.cpp cmake/s0.rc)
+add_executable(AutomationStudio WIN32 src/s1/studio.cpp cmake/s0.rc)
+add_executable(AutomationS1Tests tests/s1_integration.cpp cmake/s0.rc)
+
+foreach(target IN ITEMS AutomationMockTarget AutomationS0Probe AutomationAgent AutomationWorker AutomationStudio AutomationS1Common AutomationS1Tests)
     target_include_directories(${target} PRIVATE src/probes cmake)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE WINVER=0x0601
         _WIN32_WINNT=0x0601 NTDDI_VERSION=0x06010100 NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(${target} PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/utf-8>)
-    target_link_options(${target} PRIVATE /MANIFEST:NO)
 endforeach()
-target_link_options(AutomationMockTarget PRIVATE /SUBSYSTEM:WINDOWS,6.01)
-target_link_options(AutomationS0Probe PRIVATE /SUBSYSTEM:CONSOLE,6.01)
+target_link_options(AutomationMockTarget PRIVATE /MANIFEST:NO /SUBSYSTEM:WINDOWS,6.01)
+target_link_options(AutomationStudio PRIVATE /MANIFEST:NO /SUBSYSTEM:WINDOWS,6.01)
+foreach(target IN ITEMS AutomationS0Probe AutomationAgent AutomationWorker AutomationS1Tests)
+    target_link_options(${target} PRIVATE /MANIFEST:NO /SUBSYSTEM:CONSOLE,6.01)
+endforeach()
 target_link_libraries(AutomationMockTarget PRIVATE comctl32 user32 gdi32)
 target_link_libraries(AutomationS0Probe PRIVATE user32 gdi32 ole32 oleaut32 oleacc
     uiautomationcore ws2_32)
+target_link_libraries(AutomationS1Common PUBLIC advapi32 ole32 shell32 user32)
+target_link_libraries(AutomationAgent PRIVATE AutomationS1Common)
+target_link_libraries(AutomationWorker PRIVATE AutomationS1Common oleaut32 oleacc uiautomationcore)
+target_link_libraries(AutomationStudio PRIVATE AutomationS1Common comctl32 gdi32)
+target_link_libraries(AutomationS1Tests PRIVATE AutomationS1Common gdi32)

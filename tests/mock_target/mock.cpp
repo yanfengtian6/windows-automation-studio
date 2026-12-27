@@ -9,6 +9,7 @@ namespace {
 
 constexpr UINT_PTR completeTimer = 1;
 constexpr UINT_PTR applyTimer = 2;
+constexpr int rebuildExit = 33;
 
 struct LayoutItem {
     HWND window;
@@ -25,6 +26,7 @@ struct Target {
     unsigned doubles = 0;
     bool running = false;
     bool delayedApply = false;
+    bool rebuilding = false;
     const char* initError = nullptr;
 
     ~Target() { if (font) DeleteObject(font); }
@@ -183,9 +185,16 @@ struct Target {
             set(mock::state, L"Duplicate clicked");
             break;
         case mock::input:
-            if (notification == BN_DOUBLECLICKED) ++doubles;
+            if (notification == BN_DOUBLECLICKED) {
+                ++doubles;
+                set(mock::state, L"DoubleClick");
+            }
             if (notification == BN_CLICKED) ++clicks;
             set(mock::inputState, std::to_wstring(clicks) + L"/" + std::to_wstring(doubles));
+            break;
+        case mock::check:
+            if (notification == BN_CLICKED)
+                set(mock::state, IsDlgButtonChecked(window, mock::check) == BST_CHECKED ? L"Delay:On" : L"Delay:Off");
             break;
         case mock::quit:
             DestroyWindow(window);
@@ -224,6 +233,15 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         case WM_COMMAND:
             target->command(LOWORD(wparam), HIWORD(wparam));
             return 0;
+        case WM_NOTIFY: {
+            const auto header = reinterpret_cast<const NMHDR*>(lparam);
+            if (header->idFrom == mock::list && header->code == LVN_ITEMCHANGED) {
+                const auto changed = reinterpret_cast<const NMLISTVIEW*>(lparam);
+                if (!(changed->uOldState & LVIS_SELECTED) && (changed->uNewState & LVIS_SELECTED))
+                    target->set(mock::state, L"Selected:Reference signal");
+            }
+            return 0;
+        }
         case WM_TIMER:
             target->timer(wparam);
             return 0;
@@ -235,7 +253,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             return 0;
         }
         case WM_DESTROY:
-            PostQuitMessage(0);
+            PostQuitMessage(target->rebuilding ? rebuildExit : 0);
+            return 0;
+        case mock::rebuildWindow:
+            target->rebuilding = true;
+            DestroyWindow(window);
             return 0;
         }
     } catch (const std::exception& error) {
@@ -254,6 +276,37 @@ struct DestroyAccelerator {
     void operator()(HACCEL table) const noexcept { DestroyAcceleratorTable(table); }
 };
 
+int runWindow(HINSTANCE instance, int show) {
+    Target target;
+    constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    const HWND window = CreateWindowExW(0, mock::windowClass, L"Automation Mock Target", style,
+                                         CW_USEDEFAULT, CW_USEDEFAULT, 590, 390,
+                                         nullptr, nullptr, instance, &target);
+    s0::win(window != nullptr, target.initError ? target.initError : "create mock window");
+    const UINT dpi = s0::windowDpi(window);
+    RECT rect{0, 0, MulDiv(562, dpi, 96), MulDiv(320, dpi, 96)};
+    AdjustWindowRectEx(&rect, style, TRUE, 0);
+    SetWindowPos(window, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(window, show);
+    UpdateWindow(window);
+
+    ACCEL apply{FVIRTKEY | FCONTROL, 'R', mock::apply};
+    std::unique_ptr<std::remove_pointer_t<HACCEL>, DestroyAccelerator>
+        shortcuts(CreateAcceleratorTableW(&apply, 1));
+    s0::win(shortcuts != nullptr, "CreateAcceleratorTableW");
+    MSG message{};
+    BOOL result;
+    while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (!TranslateAcceleratorW(window, shortcuts.get(), &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    s0::win(result == 0, "GetMessageW");
+    return static_cast<int>(message.wParam);
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
@@ -268,34 +321,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         type.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
         s0::win(RegisterClassW(&type) != 0, "RegisterClassW");
 
-        Target target;
-        constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        const HWND window = CreateWindowExW(0, type.lpszClassName, L"Automation Mock Target", style,
-                                             CW_USEDEFAULT, CW_USEDEFAULT, 590, 390,
-                                             nullptr, nullptr, instance, &target);
-        s0::win(window != nullptr, target.initError ? target.initError : "create mock window");
-        const UINT dpi = s0::windowDpi(window);
-        RECT rect{0, 0, MulDiv(562, dpi, 96), MulDiv(320, dpi, 96)};
-        AdjustWindowRectEx(&rect, style, TRUE, 0);
-        SetWindowPos(window, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
-                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        ShowWindow(window, show);
-        UpdateWindow(window);
-
-        ACCEL apply{FVIRTKEY | FCONTROL, 'R', mock::apply};
-        std::unique_ptr<std::remove_pointer_t<HACCEL>, DestroyAccelerator>
-            shortcuts(CreateAcceleratorTableW(&apply, 1));
-        s0::win(shortcuts != nullptr, "CreateAcceleratorTableW");
-        MSG message{};
-        BOOL result;
-        while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-            if (!TranslateAcceleratorW(window, shortcuts.get(), &message)) {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
-        s0::win(result == 0, "GetMessageW");
-        return static_cast<int>(message.wParam);
+        int result;
+        do { result = runWindow(instance, show); } while (result == rebuildExit);
+        return result;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;
