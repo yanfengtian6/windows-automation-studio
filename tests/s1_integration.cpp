@@ -424,6 +424,16 @@ void lifecycle(Fixture& test) {
 }
 
 void recovery(Fixture& test, bool crashAgent) {
+    Json lower;
+    Json upper;
+    if (crashAgent) {
+        const auto read = test.plan(Json::array({step("GetValue", locator(mock::edit))}));
+        test.submit("read-key", read);
+        lower = test.await("read-key");
+        test.submit("READ-KEY", read);
+        upper = test.await("READ-KEY");
+        check(lower.at("execution") != upper.at("execution"), "case-sensitive requests were merged");
+    }
     const auto task = test.plan(Json::array({step("SetValue", locator(mock::edit), "43")}), verify(mock::applied, "43"));
     test.submit("uncertain", task, crashAgent ? "block-after" : "crash-after");
     Json original;
@@ -438,6 +448,9 @@ void recovery(Fixture& test, bool crashAgent) {
         check(WaitForSingleObject(worker.get(), 3000) == WAIT_OBJECT_0, "Worker survived Agent crash");
         test.agent.reset();
         test.launchAgent();
+        check(test.status("read-key").at("execution") == lower.at("execution") &&
+              test.status("READ-KEY").at("execution") == upper.at("execution"),
+              "case-sensitive request records collided on disk");
     } else original = test.await("uncertain");
     const auto recovered = test.status("uncertain");
     check(recovered.at("status") == Json("Interrupted") && recovered.at("resource") == Json("Quarantined") &&

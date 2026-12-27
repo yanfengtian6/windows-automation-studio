@@ -88,7 +88,16 @@ public:
     }
 
 private:
-    std::wstring recordPath(std::string_view id) const { return directory_ + L"\\task-" + wide(id) + L".json"; }
+    std::wstring recordPath(std::string_view id) const {
+        // Preserve the protocol's case-sensitive IDs on case-insensitive Windows volumes.
+        constexpr wchar_t hex[] = L"0123456789abcdef";
+        auto path = directory_ + L"\\task-";
+        for (const unsigned char ch : id) {
+            path += hex[ch >> 4];
+            path += hex[ch & 15];
+        }
+        return path + L".json";
+    }
 
     void persist(const Run& run) {
         if (!run.formal) return;
