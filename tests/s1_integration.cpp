@@ -2,16 +2,20 @@
 #include "../src/s1/schema.hpp"
 #include "../src/s1/studio_ids.hpp"
 #include "../src/s1/window.hpp"
+#include "../src/s1/workflow.hpp"
+#include "../src/s1/project_view.hpp"
 #include "../src/probes/mock_contract.hpp"
 
 #include <commctrl.h>
 #include <sddl.h>
+#include <deque>
 
 namespace {
 
 using namespace s0;
 using namespace s1;
 namespace ui = s1::studio_controls;
+namespace projectUi = s1::project_controls;
 
 struct Search { DWORD pid; const wchar_t* kind; HWND found = nullptr; };
 BOOL CALLBACK find(HWND window, LPARAM arg) {
@@ -665,6 +669,426 @@ void ipcBoundary(Fixture& test) {
     test.expectedError("AccessDenied", [&] { test.rpc("ping"); });
 }
 
+Json mockProject() {
+    return Json::parse(fileRead(platform::sibling(L"..\\mock-project.json")));
+}
+
+Json workflowArgs(const std::string& id, Json project, int frequency) {
+    return Json::object({{"id", id}, {"project", std::move(project)}, {"flow", "apply-frequency"},
+        {"inputs", Json::object({{"frequency", frequency}})}});
+}
+
+Json& projectFlow(Json& project) { return project["flows"].items().at(0); }
+
+void workflowChain(Fixture& test) {
+    auto source = mockProject();
+    validateProject(source);
+    const auto roundTrip = test.directory_ + L"\\project-round-trip.json";
+    writeAtomic(roundTrip, source.dump());
+    check(Json::parse(fileRead(roundTrip)) == source, "project JSON changed during round trip");
+    auto bad = workflowArgs("bad-type", source, 1);
+    bad["inputs"]["frequency"] = "1575.42";
+    test.expectedError("InvalidProject", [&] { test.rpc("submit-workflow", bad); });
+    auto invalid = source;
+    projectFlow(invalid)["steps"].items().at(3)["value"] = Json::object({{"output", "future"}});
+    test.expectedError("InvalidProject", [&] { validateProject(invalid); });
+    invalid = source;
+    projectFlow(invalid)["steps"].items().at(3)["retries"] = 2;
+    test.expectedError("InvalidProject", [&] { validateProject(invalid); });
+    invalid = source;
+    invalid["target"]["pid"] = 5;
+    test.expectedError("InvalidProject", [&] { validateProject(invalid); });
+    invalid = source;
+    projectFlow(invalid)["steps"].items().at(2)["element"] = "frequency";
+    test.expectedError("InvalidProject", [&] { validateProject(invalid); });
+
+    auto args = workflowArgs("workflow-first", source, 1575);
+    args["inputs"]["frequency"] = 1575.42;
+    send(GetDlgItem(test.mockWindow, mock::check), BM_CLICK);
+    test.rpc("submit-workflow", args);
+    projectFlow(source)["name"] = "edited after submission";
+    writeAtomic(roundTrip, source.dump());
+    const auto first = test.await("workflow-first");
+    check(first.at("status") == Json("Succeeded") && first.at("business") == Json("Verified"),
+          ("workflow did not verify: " + first.at("reason").string()).c_str());
+    check(first.at("request") == args && first.at("workflowPlan").at("inputs").at("frequency") == Json(1575.42) &&
+          first.at("outputs").at("actual") == Json("1575.42"), "workflow lost immutable inputs or output");
+    const auto& results = first.at("actions").items();
+    check(results.size() == 7 && results[5].at("durationMs").number() >= 100 &&
+          results[5].at("detail").at("evidence").at("status") == Json("Passed") &&
+          first.at("intents").items().size() == 2, "steps, timings or permits are incorrect");
+    check(test.rpc("submit-workflow", args) == first, "completed request was submitted twice");
+    auto edited = args;
+    edited["project"] = source;
+    test.expectedError("Conflict", [&] { test.rpc("submit-workflow", edited); });
+
+    const auto oldInstance = first.at("targetSnapshot").at("created");
+    test.terminate(*test.mockProcess);
+    test.mockProcess.reset();
+    test.rpc("submit-workflow", workflowArgs("workflow-restart", args.at("project"), 1234));
+    check(poll(2200, [&] { return test.status("workflow-restart").at("status") == Json("WaitingForWindow"); }),
+          "target absence did not enter bounded window wait");
+    test.launchMock();
+    const auto restarted = test.await("workflow-restart");
+    check(restarted.at("status") == Json("Succeeded") && restarted.at("outputs").at("actual") == Json("1234") &&
+          restarted.at("targetSnapshot").at("created") != oldInstance &&
+          restarted.at("actions").items().front().at("durationMs").number() > 0,
+          "same workflow did not resolve the restarted target");
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto id = "workflow-repeat-" + std::to_string(repeat);
+        test.rpc("submit-workflow", workflowArgs(id, args.at("project"), 1450 + repeat));
+        const auto record = test.await(id);
+        check(record.at("status") == Json("Succeeded") && record.at("outputs").at("actual") == Json(std::to_string(1450 + repeat)),
+              "repeated workflow did not use the new input");
+    }
+    std::puts("typed inputs, saved project, delayed transition, output references, snapshot and target restart verified");
+}
+
+void workflowFailures(Fixture& test) {
+    auto source = mockProject();
+    auto altered = source;
+    altered["elements"]["frequency"] = locator(Json::object({{"name", "NeverCreated"}, {"type", 50004}}));
+    projectFlow(altered)["steps"].items().at(1)["waitMs"] = 250;
+    test.rpc("submit-workflow", workflowArgs("workflow-missing", altered, 15));
+    const auto missing = test.await("workflow-missing");
+    check(missing.at("status") == Json("Failed") && missing.at("code") == Json("WaitTimeout") &&
+          missing.at("actions").items().size() == 2 && missing.at("intents").items().empty(),
+          "missing element did not stop subsequent steps");
+    altered = source;
+    altered["elements"]["frequency"] = locator(Json::object({{"name", "Duplicate"}}));
+    test.rpc("submit-workflow", workflowArgs("workflow-ambiguous", altered, 15));
+    const auto ambiguous = test.await("workflow-ambiguous");
+    check(ambiguous.at("code") == Json("Ambiguous") && ambiguous.at("intents").items().empty(),
+          "ambiguous element received a permit");
+    {
+        platform::ManagedProcess second(platform::sibling(L"AutomationMockTarget.exe"), L"");
+        waitWindow(second, mock::windowClass);
+        test.expectedError("Ambiguous", [&] { test.rpc("submit-workflow", workflowArgs("ambiguous-window", source, 15)); });
+        check(second.clean(), "second synthetic target did not exit");
+    }
+    projectFlow(source)["steps"].items().front()["waitMs"] = 650;
+    test.terminate(*test.mockProcess);
+    test.mockProcess.reset();
+    test.rpc("submit-workflow", workflowArgs("workflow-timeout", source, 15));
+    const auto timeout = test.await("workflow-timeout");
+    check(timeout.at("status") == Json("TimedOut") && timeout.at("intents").items().empty(), "window wait did not time out");
+    test.rpc("submit-workflow", workflowArgs("workflow-cancel", source, 15));
+    test.rpc("cancel", Json::object({{"id", "workflow-cancel"}}));
+    check(test.await("workflow-cancel").at("status") == Json("Cancelled"), "waiting workflow ignored cancellation");
+
+    test.launchMock();
+    auto interrupted = mockProject();
+    interrupted["elements"]["missing"] = locator(Json::object({{"name", "NeverCreated"}}));
+    auto& steps = projectFlow(interrupted)["steps"].items();
+    steps.insert(steps.begin() + 4, Json::object({{"id", "long-wait"}, {"action", "WaitElement"},
+        {"element", "missing"}, {"waitMs", 5000}}));
+    test.rpc("submit-workflow", workflowArgs("workflow-target-exit", interrupted, 37));
+    check(poll(5000, [&] {
+        const auto record = test.status("workflow-target-exit");
+        const auto progress = record.find("progress");
+        return progress && progress->at("step") == Json("long-wait");
+    }), "workflow did not reach its intermediate wait");
+    test.terminate(*test.mockProcess);
+    test.mockProcess.reset();
+    const auto stopped = test.await("workflow-target-exit");
+    check(stopped.at("status") != Json("Succeeded") && stopped.at("actions").items().size() >= 4 &&
+          stopped.at("intents").items().size() == 1 && stopped.at("resource") == Json("Quarantined"),
+          "target exit lost completed results or permitted further actions");
+    test.stopAgent();
+    test.launchAgent();
+    check(test.status("workflow-target-exit") == stopped && test.rpc("ping").at("quarantined").boolean(),
+          "workflow result or isolation changed after restart");
+    const auto recovered = test.rpc("release-isolation", Json::object({{"inputConfirmed", true},
+        {"targetConfirmed", true}, {"reason", "synthetic target exited and its external state was reviewed"}}));
+    check(recovered.at("jobsEmpty").boolean() && recovered.at("inputClear").boolean() &&
+          !test.rpc("ping").at("quarantined").boolean(), "workflow isolation was not released after confirmed safety");
+    test.launchMock();
+    test.rpc("submit-workflow", workflowArgs("workflow-recovered", mockProject(), 41));
+    check(test.await("workflow-recovered").at("status") == Json("Succeeded"),
+          "reviewed workflow resource did not become available");
+    std::puts("missing and duplicate controls, duplicate windows, timeout, cancellation and target loss verified");
+}
+
+struct DialogSearch { HWND owner; HWND found = nullptr; };
+
+BOOL CALLBACK findDialog(HWND window, LPARAM parameter) {
+    auto& target = *reinterpret_cast<DialogSearch*>(parameter);
+    wchar_t name[30]{};
+    if (GetWindow(window, GW_OWNER) == target.owner && IsWindowVisible(window) &&
+        GetClassNameW(window, name, ARRAYSIZE(name)) && std::wstring_view(name) == L"#32770") {
+        target.found = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL CALLBACK findTextField(HWND window, LPARAM parameter) {
+    wchar_t name[30]{};
+    if (GetClassNameW(window, name, ARRAYSIZE(name)) && std::wstring_view(name) == L"Edit") {
+        const auto comboBox = GetAncestor(window, GA_PARENT);
+        wchar_t parentName[32]{};
+        if (!GetClassNameW(comboBox, parentName, ARRAYSIZE(parentName)) ||
+            std::wstring_view(parentName) != L"ComboBox") return TRUE;
+        *reinterpret_cast<HWND*>(parameter) = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void projectFile(HWND editor, int id, const std::wstring& path) {
+    win(PostMessageW(editor, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), 0) != FALSE, "open project file dialog");
+    DialogSearch popup{editor};
+    check(poll(3500, [&] {
+        EnumWindows(findDialog, reinterpret_cast<LPARAM>(&popup));
+        return popup.found != nullptr;
+    }), "native file dialog did not appear");
+    HWND field = GetDlgItem(popup.found, 1152);
+    if (!field) {
+        if (const auto nameBox = GetDlgItem(popup.found, 1148))
+            EnumChildWindows(nameBox, findTextField, reinterpret_cast<LPARAM>(&field));
+    }
+    if (!field) EnumChildWindows(popup.found, findTextField, reinterpret_cast<LPARAM>(&field));
+    require(field != nullptr, "TestFixture", "native filename field not found");
+    set(field, path);
+    win(PostMessageW(popup.found, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED),
+                     reinterpret_cast<LPARAM>(GetDlgItem(popup.found, IDOK))) != FALSE, "accept project file dialog");
+    check(poll(4000, [&] { return !IsWindow(popup.found); }), "native file dialog did not accept path");
+}
+
+void workflowStudio(Fixture& test) {
+    const auto example = test.directory_ + L"\\original.json";
+    const auto saved = test.directory_ + L"\\saved.json";
+    const auto exported = test.directory_ + L"\\exported.json";
+    const auto source = mockProject();
+    writeAtomic(example, source.dump());
+    test.launchStudio();
+    command(test.studio, ui::project);
+    const auto editor = waitWindow(*test.studioProcess, projectUi::viewClass);
+    projectFile(editor, projectUi::openProject, example);
+    const auto list = GetDlgItem(editor, projectUi::stepList);
+    check(poll(2500, [&] { return send(list, LB_GETCOUNT) == 7; }), "project steps did not load in Studio");
+    send(list, LB_SETCURSEL, 1);
+    command(editor, projectUi::stepList, LBN_SELCHANGE);
+    command(editor, projectUi::checkStep);
+    const auto status = GetDlgItem(editor, projectUi::state);
+    check(poll(5500, [&] { return text(status).find(L"预检通过") != std::wstring::npos; }), "step preflight did not complete");
+    auto stepEdit = Json::parse(utf8(text(GetDlgItem(editor, projectUi::stepOptions))));
+    stepEdit["waitMs"] = 1300;
+    set(GetDlgItem(editor, projectUi::stepOptions), wide(stepEdit.dump()));
+    command(editor, projectUi::editStep);
+    command(editor, projectUi::downStep);
+    command(editor, projectUi::upStep);
+    command(editor, projectUi::addStep);
+    check(send(list, LB_GETCOUNT) == 8, "step editor could not add a step");
+    command(editor, projectUi::deleteStep);
+    check(send(list, LB_GETCOUNT) == 7, "step editor could not delete a step");
+    projectFile(editor, projectUi::saveAs, saved);
+    auto expected = source;
+    projectFlow(expected)["steps"].items().at(1)["waitMs"] = 1300;
+    check(poll(2500, [&] { return GetFileAttributesW(saved.c_str()) != INVALID_FILE_ATTRIBUTES; }) &&
+          Json::parse(fileRead(saved)) == expected, "save-as did not serialize the edited workflow");
+    projectFile(editor, projectUi::exportProject, exported);
+    check(poll(2500, [&] { return GetFileAttributesW(exported.c_str()) != INVALID_FILE_ATTRIBUTES; }) &&
+          fileRead(exported) == fileRead(saved), "project export differs from its project");
+    projectFile(editor, projectUi::importProject, exported);
+    check(poll(2500, [&] { return text(status).find(L"已导入项目") != std::wstring::npos; }), "project import did not complete");
+    set(GetDlgItem(editor, projectUi::inputValues), L"{\"frequency\": 156.75}");
+    command(editor, projectUi::runFlow);
+    check(poll(10500, [&] { return text(status).find(L"Succeeded") != std::wstring::npos; }) &&
+          text(GetDlgItem(test.mockWindow, mock::applied)) == L"156.75", "Studio workflow did not verify applied mock state");
+    std::puts("Studio native project open, edit, reorder, save, export, import, single-step preflight and run verified");
+}
+
+class NotepadDocument {
+public:
+    NotepadDocument(Scope scope, std::wstring path, std::string marker)
+        : scope_(std::move(scope)), path_(std::move(path)), marker_(std::move(marker)) {}
+    ~NotepadDocument() {
+        if (target_.hwnd) {
+            try { close(); } catch (const std::exception& problem) { std::fprintf(stderr, "%s\n", problem.what()); }
+        }
+    }
+    void open() {
+        const auto windows = call(scope_, request("windows"));
+        for (const auto& row : windows.items())
+            if (_wcsicmp(wide(row.at("process").string()).c_str(), L"Notepad.exe") == 0)
+                throw Skip("close existing Notepad windows before validating a disposable document");
+        wchar_t directory[MAX_PATH]{};
+        const UINT length = GetSystemDirectoryW(directory, ARRAYSIZE(directory));
+        require(length > 0 && length < ARRAYSIZE(directory), "TestFixture", "cannot locate Windows system directory");
+        auto launched = platform::create(std::wstring(directory, length) + L"\\notepad.exe", platform::quoted(path_), 0);
+        check(poll(7500, [&] {
+            const auto rows = call(scope_, request("windows"));
+            for (const auto& row : rows.items()) {
+                if (_wcsicmp(wide(row.at("process").string()).c_str(), L"Notepad.exe") != 0 ||
+                    row.at("title").string().find(marker_) == std::string::npos) continue;
+                require(!target_.hwnd, "TestFixture", "more than one window belongs to the synthetic document");
+                target_ = Target::fromJson(row);
+                reference_ = row.at("id").string();
+            }
+            return target_.hwnd != nullptr;
+        }), "installed Notepad did not open the synthetic document");
+        process_.reset(OpenProcess(SYNCHRONIZE, FALSE, target_.pid));
+        require(process_ != nullptr, "TestFixture", "cannot observe the synthetic Notepad instance");
+    }
+    void close() {
+        const auto own = readWindow(target_.hwnd);
+        require(own.pid == target_.pid && own.created == target_.created &&
+                own.title.find(wide(marker_)) != std::wstring::npos, "TestFixture", "Notepad no longer owns the synthetic document");
+        win(PostMessageW(own.hwnd, WM_CLOSE, 0, 0) != FALSE, "close synthetic Notepad window");
+        check(WaitForSingleObject(process_.get(), 4500) == WAIT_OBJECT_0, "Notepad process did not exit after closing its document");
+        target_ = Target{};
+        process_.reset();
+    }
+    const Target& identity() const { return target_; }
+    Json inspect(Json plan) {
+        plan["target"] = reference_;
+        const auto reply = call(scope_, request("inspect", Json::object({{"plan", plan}})));
+        const auto record = await(reply.at("id").string(), 5000);
+        check(record.at("status") == Json("Succeeded"), record.at("reason").string().c_str());
+        return record.at("data");
+    }
+    Json await(const std::string& id, DWORD budget) {
+        Json record;
+        check(poll(budget, [&] {
+            record = call(scope_, request("status", Json::object({{"id", id}})));
+            return terminal(record.at("status").string());
+        }), "Notepad automation did not reach a terminal state");
+        return record;
+    }
+private:
+    Scope scope_;
+    std::wstring path_;
+    std::string marker_;
+    std::string reference_;
+    Target target_;
+    Handle process_;
+};
+
+Json findNotepadEditor(NotepadDocument& document, bool& writable) {
+    struct NodePath { Json route, selectors; };
+    std::deque<NodePath> pending{{Json::array(), Json::array()}};
+    while (!pending.empty()) {
+        const auto path = pending.front();
+        pending.pop_front();
+        const auto tree = document.inspect(Json::object({{"mode", "tree"}, {"route", path.route}, {"offset", 0}}));
+        Json candidate;
+        for (const auto& node : tree.at("nodes").items()) {
+            const auto& properties = node.at("properties");
+            const auto type = observationValue(properties.at("ControlType"));
+            auto selectors = path.selectors;
+            selectors.items().push_back(node.at("selector"));
+            const auto offscreen = observationValue(properties.at("IsOffscreen"));
+            const bool visible = observationValue(properties.at("BoundingRectangle")) &&
+                                 (!offscreen || !offscreen->boolean());
+            if (type && (*type == Json(50004) || *type == Json(50030)) && visible) {
+                const auto patterns = observationValue(properties.at("Patterns"));
+                if (node.at("writable").boolean() || (patterns && std::find(patterns->items().begin(),
+                    patterns->items().end(), Json("Text")) != patterns->items().end())) {
+                    require(candidate.null(), "Ambiguous", "multiple visible editable Notepad controls");
+                    writable = node.at("writable").boolean();
+                    auto last = selectors.items().back().fields();
+                    if (last.find("class") != last.end()) last.erase("name");
+                    selectors.items().back() = std::move(last);
+                    candidate = Json::object({{"v", 1}, {"candidates", Json::array({selectors})}});
+                }
+            }
+            if (node.at("expandable").boolean() && path.route.items().size() < 3 && pending.size() < 12) {
+                auto route = path.route;
+                route.items().push_back(node.at("key"));
+                pending.push_back({std::move(route), std::move(selectors)});
+            }
+        }
+        if (!candidate.null()) return candidate;
+    }
+    throw Error("TestFixture", "no supported editable control in the synthetic Notepad document");
+}
+
+void workflowNotepad(const std::wstring& report) {
+    const Scope scope;
+    try {
+        call(scope, request("ping"), 180);
+        throw Skip("another Agent is running on the current desktop");
+    } catch (const Error& error) {
+        if (error.code != "AgentUnavailable") throw;
+    }
+    auto agent = platform::ManagedProcess(platform::sibling(L"AutomationAgent.exe"), L"");
+    check(poll(4500, [&] {
+        try {
+            const auto status = call(scope, request("ping"), 180);
+            require(!status.at("quarantined").boolean(), "Quarantined", "production Agent requires resource review");
+            return true;
+        } catch (const Error& error) { if (error.code != "AgentUnavailable") throw; return false; }
+    }), "production Agent did not start for the real application");
+
+    wchar_t temporary[MAX_PATH]{};
+    const DWORD length = GetTempPathW(ARRAYSIZE(temporary), temporary);
+    require(length > 0 && length < ARRAYSIZE(temporary), "TestFixture", "cannot locate temporary folder");
+    const auto root = std::wstring(temporary, length) + L"WindowsAutomationStudio-Workflow";
+    ensureDirectory(root);
+    const auto base = "was-" + utf8(uniqueName()).substr(1, 36);
+    const auto name = base + ".txt";
+    const auto artifact = root + L"\\" + wide(name);
+    writeAtomic(artifact, "synthetic initial content");
+    struct RemoveFile {
+        const std::wstring& path;
+        ~RemoveFile() { DeleteFileW(path.c_str()); }
+    } cleanup{artifact};
+    ensureDirectory(report);
+
+    NotepadDocument document(scope, artifact, base);
+    document.open();
+    bool writable = false;
+    const auto locator = findNotepadEditor(document, writable);
+    const auto& identity = document.identity();
+    const auto firstCreation = identity.created;
+    const auto readFile = Json::object({{"artifact", name}, {"property", "Value"}, {"mode", "Change"},
+        {"comparison", "Contains"}, {"expected", Json::object({{"input", "marker"}})}, {"waitMs", 2800}});
+    const auto project = Json::object({{"v", 1}, {"name", "Disposable Notepad test"}, {"version", "1.0"},
+        {"target", Json::object({{"image", "Notepad.exe"}, {"class", utf8(identity.className)}, {"titleContains", base}})},
+        {"elements", Json::object({{"document", locator}})}, {"flows", Json::array({Json::object({
+            {"id", "save-document"}, {"name", "Save and verify text"}, {"onError", "Stop"}, {"timeoutMs", 9000},
+            {"inputs", Json::object({{"marker", Json::object({{"type", "string"}})}})}, {"outputs", Json::array({"disk"})},
+            {"steps", Json::array({
+                Json::object({{"id", "window"}, {"action", "FindWindow"}}),
+                Json::object({{"id", "activate"}, {"action", "ActivateWindow"}}),
+                Json::object({{"id", "locate"}, {"action", "FindElement"}, {"element", "document"}}),
+                Json::object({{"id", "write"}, {"action", writable ? "SetValue" : "SendKeys"}, {"element", "document"},
+                    {"value", Json::object({{"input", "marker"}})}}),
+                Json::object({{"id", "save"}, {"action", "Shortcut"}, {"value", "Save"}}),
+                Json::object({{"id", "read-file"}, {"action", "Assert"}, {"output", "disk"}, {"condition",
+                    Json::object({{"artifact", name}, {"property", "Value"}, {"comparison", "Contains"},
+                        {"expected", Json::object({{"input", "marker"}})}, {"waitMs", 2600}})}})})},
+            {"verify", readFile}})})}});
+    const auto projectPath = report + L"\\notepad-project.json";
+    writeAtomic(projectPath, project.dump());
+    validateProject(project);
+    std::printf("Notepad window class %s, UIA selector %s, text driver %s\n",
+                utf8(identity.className).c_str(), locator.dump().c_str(), writable ? "SetValue" : "SendKeys");
+    for (int index = 0; index < 2; ++index) {
+        const auto marker = index == 0 ? "Workflow synthetic Alpha 731" : "Workflow synthetic Beta 942";
+        const auto id = utf8(uniqueName());
+        const auto opened = call(scope, request("submit-workflow", Json::object({{"id", id},
+            {"project", Json::parse(fileRead(projectPath))}, {"flow", "save-document"},
+            {"inputs", Json::object({{"marker", marker}})}})), 3000);
+        const auto result = document.await(opened.at("id").string(), 12000);
+        writeAtomic(report + L"\\notepad-run-" + std::to_wstring(index + 1) + L".json", result.dump());
+        check(result.at("status") == Json("Succeeded") && result.at("business") == Json("Verified"),
+              ("real app workflow failed: " + result.at("code").string() + " " + result.at("reason").string()).c_str());
+        check(result.at("verification").at("source") == Json("Artifact") &&
+              result.at("outputs").at("disk").string().find(marker) != std::string::npos &&
+              fileRead(artifact).find(marker) != std::string::npos, "real Notepad save did not persist the marker");
+        std::printf("Verified Notepad instance %lu and independent disk output on run %d\n", document.identity().pid, index + 1);
+        document.close();
+        if (index == 0) {
+            document.open();
+            check(document.identity().created != firstCreation, "Notepad did not restart in a new process");
+        }
+    }
+    call(scope, request("shutdown"));
+    check(WaitForSingleObject(agent.process(), 3500) == WAIT_OBJECT_0 && agent.clean(), "real application test Agent did not exit");
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -672,6 +1096,11 @@ int wmain(int argc, wchar_t** argv) {
         check(argc == 3, "usage: AutomationS1Tests <case> <isolated-state-dir>");
         if (!activeDesktop()) throw Skip("interactive input desktop unavailable");
         const std::wstring_view name(argv[1]);
+        if (name == L"workflow-notepad") {
+            workflowNotepad(argv[2]);
+            std::puts("PASS");
+            return 0;
+        }
         Fixture test(argv[2]);
         if (name == L"studio-chain") studioChain(test);
         else if (name == L"actions") actions(test);
@@ -685,6 +1114,9 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"history-retention") historyRetention(test);
         else if (name == L"isolation-recovery") isolationRecovery(test);
         else if (name == L"ipc-boundary") ipcBoundary(test);
+        else if (name == L"workflow-chain") workflowChain(test);
+        else if (name == L"workflow-failures") workflowFailures(test);
+        else if (name == L"workflow-studio") workflowStudio(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;

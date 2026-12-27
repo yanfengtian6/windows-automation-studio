@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.27)
-project(WindowsAutomationStudioS0 LANGUAGES CXX RC)
+project(WindowsAutomationStudio VERSION 0.2.0 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-    message(FATAL_ERROR "S0 requires Windows and Microsoft Visual C++")
+    message(FATAL_ERROR "Windows Automation Studio requires Windows and Microsoft Visual C++")
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
@@ -17,11 +17,12 @@ add_executable(AutomationS0Probe
     src/probes/transport.cpp cmake/s0.rc)
 
 add_library(AutomationS1Common STATIC
-    src/s1/json.cpp src/s1/local.cpp src/s1/schema.cpp src/s1/window.cpp)
+    src/s1/json.cpp src/s1/local.cpp src/s1/schema.cpp src/s1/window.cpp src/s1/workflow.cpp)
 add_executable(AutomationAgent src/s1/agent.cpp src/s1/journal.cpp cmake/s0.rc)
 add_executable(AutomationWorker src/s1/worker.cpp src/s1/uia.cpp cmake/s0.rc)
-add_executable(AutomationStudio WIN32 src/s1/studio.cpp cmake/s0.rc)
+add_executable(AutomationStudio WIN32 src/s1/studio.cpp src/s1/project_view.cpp cmake/s0.rc)
 add_executable(AutomationS1Tests tests/s1_integration.cpp cmake/s0.rc)
+configure_file(examples/mock-project.json mock-project.json COPYONLY)
 
 foreach(target IN ITEMS AutomationMockTarget AutomationS0Probe AutomationAgent AutomationWorker AutomationStudio AutomationS1Common AutomationS1Tests)
     target_include_directories(${target} PRIVATE src/probes cmake)
@@ -41,5 +42,5 @@ target_link_libraries(AutomationS0Probe PRIVATE user32 gdi32 ole32 oleaut32 olea
 target_link_libraries(AutomationS1Common PUBLIC advapi32 ole32 shell32 user32)
 target_link_libraries(AutomationAgent PRIVATE AutomationS1Common)
 target_link_libraries(AutomationWorker PRIVATE AutomationS1Common oleaut32 oleacc uiautomationcore)
-target_link_libraries(AutomationStudio PRIVATE AutomationS1Common comctl32 gdi32)
+target_link_libraries(AutomationStudio PRIVATE AutomationS1Common comctl32 gdi32 comdlg32)
 target_link_libraries(AutomationS1Tests PRIVATE AutomationS1Common gdi32)

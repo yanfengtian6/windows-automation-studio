@@ -1,0 +1,35 @@
+{
+  "v": 1,
+  "name": "Synthetic frequency workflow",
+  "version": "1.0",
+  "target": {"image": "AutomationMockTarget.exe", "class": "AutomationMockTarget.S0"},
+  "elements": {
+    "frequency": {"v": 1, "candidates": [[{"id": "100", "type": 50004}]]},
+    "apply": {"v": 1, "candidates": [[{"id": "101", "type": 50000}]]},
+    "effective": {"v": 1, "candidates": [[{"id": "109", "type": 50004}]]}
+  },
+  "flows": [{
+    "id": "apply-frequency",
+    "name": "Set and verify effective frequency",
+    "inputs": {"frequency": {"type": "number", "default": 1575.42}},
+    "timeoutMs": 9000,
+    "onError": "Stop",
+    "steps": [
+      {"id": "window", "action": "WaitWindow", "waitMs": 4000},
+      {"id": "find-input", "action": "WaitElement", "element": "frequency", "waitMs": 1500},
+      {"id": "before", "action": "GetValue", "element": "effective", "output": "previous"},
+      {"id": "edit", "action": "SetValue", "element": "frequency", "value": {"input": "frequency"}},
+      {"id": "apply", "action": "Click", "element": "apply"},
+      {"id": "changed", "action": "WaitChange", "baseline": {"output": "previous"},
+        "condition": {"element": "effective", "property": "Value", "mode": "Change",
+          "comparison": "Equal", "expected": {"input": "frequency", "as": "text"}, "waitMs": 2000},
+        "output": "actual"},
+      {"id": "assert", "action": "Assert",
+        "condition": {"element": "effective", "property": "Value", "comparison": "Equal",
+          "expected": {"output": "actual"}, "waitMs": 500}}
+    ],
+    "verify": {"element": "effective", "property": "Value", "mode": "Change",
+      "comparison": "Equal", "expected": {"input": "frequency", "as": "text"}, "waitMs": 600},
+    "outputs": ["actual", "previous"]
+  }]
+}

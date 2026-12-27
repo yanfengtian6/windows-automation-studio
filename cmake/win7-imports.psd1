@@ -2,6 +2,7 @@
     # Reviewed import names are shared between x86 and x64; PE machine is checked separately.
     # References and scope of this list are recorded in docs/ROADMAP.md.
     'comctl32.dll' = 'InitCommonControlsEx'
+    'comdlg32.dll' = 'GetOpenFileNameW GetSaveFileNameW CommDlgExtendedError'
     'advapi32.dll' = 'ConvertSidToStringSidW ConvertStringSecurityDescriptorToSecurityDescriptorW EqualSid GetSidSubAuthority GetSidSubAuthorityCount GetTokenInformation OpenProcessToken ConvertStringSidToSidW DuplicateTokenEx GetLengthSid ImpersonateNamedPipeClient OpenThreadToken RevertToSelf SetThreadToken SetTokenInformation'
     'gdi32.dll' = 'CombineRgn CreateFontW CreateRectRgn CreateSolidBrush DeleteObject GetDeviceCaps'
     'ole32.dll' = 'CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize StringFromGUID2'
@@ -43,7 +44,7 @@ InitializeProcThreadAttributeList DeleteProcThreadAttributeList UpdateProcThread
 CreateDirectoryW CreateMutexW DeleteFileW FindFirstFileW GetFileAttributesW GetFileInformationByHandle
 GetNamedPipeClientProcessId GetNamedPipeClientSessionId GetNamedPipeServerProcessId GetNamedPipeServerSessionId
 GetProcessTimes GetSystemTime MoveFileExW ProcessIdToSessionId QueryFullProcessImageNameW SetEvent WaitForMultipleObjects
-GetNamedPipeInfo OpenJobObjectW ReleaseMutex
+GetNamedPipeInfo GetSystemDirectoryW OpenJobObjectW ReleaseMutex
 '@
     'user32.dll' = @'
 AdjustWindowRectEx AllowSetForegroundWindow AppendMenuW CheckRadioButton ClientToScreen CloseDesktop
@@ -58,7 +59,7 @@ PostQuitMessage RegisterClassW ReleaseDC ScreenToClient SendDlgItemMessageW Send
 SendMessageW SetForegroundWindow SetMenu SetTimer SetWindowLongPtrW SetWindowLongW SetWindowPos
 SetWindowTextW ShowWindow TranslateAcceleratorW TranslateMessage UpdateWindow WaitForInputIdle WindowFromPoint
 BeginPaint CharLowerBuffW EnableWindow EndPaint EqualRect FillRect GetProcessWindowStation GetWindowTextLengthW
-GetWindowTextW IsDialogMessageW IsWindow PeekMessageW PostThreadMessageW RegisterHotKey SetCursorPos
+GetWindowTextW IsChild IsDialogMessageW IsWindow PeekMessageW PostThreadMessageW RegisterHotKey SetCursorPos
 SetLayeredWindowAttributes SetWindowRgn SetWinEventHook ShowWindowAsync UnhookWinEvent UnregisterHotKey
 '@
 }

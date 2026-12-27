@@ -1,4 +1,5 @@
 #include "schema.hpp"
+#include "workflow.hpp"
 
 #include <algorithm>
 #include <array>
@@ -69,10 +70,12 @@ void validateRule(const Json& rule) {
 }
 
 bool mutates(std::string_view action) {
-    return action != "GetValue" && action != "ReadProperty" && action != "ActivateWindow";
+    return dispatches(action) && action != "ActivateWindow";
 }
 
-bool dispatches(std::string_view action) { return action != "GetValue" && action != "ReadProperty"; }
+bool dispatches(std::string_view action) {
+    return action != "GetValue" && action != "ReadProperty" && !windowStep(action) && !observationStep(action);
+}
 
 bool settingsOnly(const Json& plan) {
     bool setting = false;
@@ -101,9 +104,14 @@ bool skipSatisfied(const Json& rule) { return hasField(rule, "allowSatisfied") &
 void validateVerificationRule(const Json& rule) {
     for (const auto& [key, value] : rule.fields())
         require(key == "rule" || key == "property" || key == "expected" || key == "waitMs" ||
-                key == "comparison" || key == "mode" || key == "allowSatisfied",
+                key == "comparison" || key == "mode" || key == "allowSatisfied" || key == "artifact",
                 "InvalidTask", "unexpected verification field");
-    validateRule(rule.at("rule"));
+    if (usesArtifact(rule)) {
+        const auto file = textField(rule, "artifact", 54);
+        require(file.size() > 4 && file.substr(file.size() - 4) == ".txt" &&
+                validId(file.substr(0, file.size() - 4)) && !hasField(rule, "rule") &&
+                rule.at("property") == Json("Value"), "InvalidTask", "invalid workflow text artifact");
+    } else validateRule(rule.at("rule"));
     validateProperty(rule);
     intField(rule, "waitMs", 100, 5000);
     if (const auto mode = rule.find("mode"))
@@ -128,7 +136,8 @@ void validateVerificationRule(const Json& rule) {
 }
 
 const Json* observationValue(const Json& observation) {
-    return !observation.null() && observation.at("status") == Json("Available") ? &observation.at("value") : nullptr;
+    const auto status = observation.null() ? nullptr : observation.find("status");
+    return status && *status == Json("Available") ? observation.find("value") : nullptr;
 }
 
 Match compareObservation(const Json& rule, const Json& observation) {
@@ -161,7 +170,7 @@ Json verificationEvidence(const Json& rule, const Json& before, const Json& afte
         {"actual", after}, {"mode", changeVerification(rule) ? "Change" : "Target"}, {"comparison", comparison(rule)},
         {"transitionRequired", needsChange || changeVerification(rule)},
         {"expected", hasField(rule, "expected") ? rule.at("expected") : Json{}},
-        {"outcome", skipped ? "AlreadySatisfied" : "Observed"}, {"source", "UIA"}});
+        {"outcome", skipped ? "AlreadySatisfied" : "Observed"}, {"source", usesArtifact(rule) ? "Artifact" : "UIA"}});
 }
 
 void validateTask(const Json& plan) {
@@ -187,6 +196,7 @@ void validateTask(const Json& plan) {
     }
     if (const auto verification = plan.find("verify")) {
         validateVerificationRule(*verification);
+        require(!usesArtifact(*verification), "InvalidTask", "artifact verification requires a workflow");
         require(!skipSatisfied(*verification) || settingsOnly(plan), "InvalidTask",
                 "only explicit idempotent SetValue tasks can skip as already satisfied");
     } else {

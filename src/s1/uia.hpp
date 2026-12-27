@@ -21,7 +21,10 @@ public:
     Json runStep(const Json& step, const std::function<void()>& authorize);
     Json observe(const Json& description);
     Json verify(const Json& description, const Json& before, bool needsChange);
+    Json windowObservation();
+    Json checkStep(const Json& step);
     void validateVerification(const Json& plan);
+    void requireIndependent(const Json& verification, const Json& step);
 
 private:
     Element locate(const Json& rule);

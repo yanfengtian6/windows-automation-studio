@@ -2,19 +2,24 @@
 param(
     [ValidateSet('x86','x64')][string[]]$Architecture = @('x86','x64'),
     [ValidateSet('Debug','Release')][string[]]$Configuration = @('Debug','Release'),
-    [ValidateRange(1,2)][int]$Jobs = 2
+    [ValidateRange(1,2)][int]$Jobs = 2,
+    [switch]$Workflow
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's0-common.ps1')
 . (Join-Path $PSScriptRoot 's0-import-check.ps1')
 $stamp = '{0:yyyyMMdd-HHmmss-fff}-{1}' -f [DateTime]::UtcNow, $PID
-$reportDir = Join-Path $S0Root "out\s1-reports\$stamp"
+$stage = if ($Workflow) { 's2' } else { 's1' }
+$reportDir = Join-Path $S0Root "out\$stage-reports\$stamp"
 $null = New-Item -ItemType Directory -Path $reportDir
 $results = New-Object 'System.Collections.Generic.List[object]'
 $cases = @('studio-chain', 'actions', 'refusal', 'lifecycle', 'worker-crash', 'agent-restart', 'cleanup-isolation',
     'verification-policy', 'reconnect-submission', 'history-retention', 'isolation-recovery', 'ipc-boundary')
 $images = @('AutomationStudio', 'AutomationAgent', 'AutomationWorker', 'AutomationS1Tests')
+$fixtureNames = @($images + 'AutomationMockTarget' + 'AutomationS0Probe' + 'notepad')
+$existing = @(Get-Process -Name $fixtureNames -ErrorAction SilentlyContinue | ForEach-Object Id)
+if ($Workflow) { $cases += @('workflow-chain', 'workflow-failures', 'workflow-studio') }
 
 function Add-Check($name, $arch, $config, $status, $detail, $artifact, $required = $true) {
     $results.Add([pscustomobject]@{
@@ -95,7 +100,9 @@ foreach ($arch in $Architecture) {
             $blocked = $_.Exception.Message
             Add-Check 'build' $arch $config 'FAIL' $blocked $buildLog
         }
-        foreach ($test in $cases) {
+        $configuredCases = @($cases)
+        if ($Workflow -and $arch -eq 'x64' -and $config -eq 'Release') { $configuredCases += 'workflow-notepad' }
+        foreach ($test in $configuredCases) {
             if ($blocked) {
                 Add-Check $test $arch $config 'NOT_RUN' 'Build failed.' $null
                 continue
@@ -121,6 +128,18 @@ foreach ($arch in $Architecture) {
 Add-Check 'windows-7-sp1' $null $null 'NOT_RUN' 'Physical host deferred.' $null $false
 Add-Check 'windows-10' $null $null 'NOT_RUN' 'Physical host deferred.' $null $false
 Add-Check 'multiple-monitors' $null $null 'NOT_RUN' 'Physical multi-display validation deferred; see S0 case details.' $null $false
+if ($Workflow) {
+    if ('x64' -notin $Architecture -or 'Release' -notin $Configuration) {
+        Add-Check 'workflow-notepad' 'x64' 'Release' 'NOT_RUN' 'The real-app case requires the x64 Release configuration.' $null
+    }
+    $remaining = @(Get-Process -Name $fixtureNames -ErrorAction SilentlyContinue | Where-Object { $_.Id -notin $existing })
+    if ($remaining) {
+        Add-Check 'test-process-cleanup' $null $null 'FAIL' (($remaining | ForEach-Object { "$($_.Name) $($_.Id)" }) -join ', ') $null
+    } else {
+        Add-Check 'test-process-cleanup' $null $null 'PASS' 'No new test process remains.' $null
+    }
+    Add-Check 'industrial-application' $null $null 'NOT_RUN' 'No authorized industrial application or business fixture supplied.' $null $false
+}
 $counts = [ordered]@{}
 foreach ($status in @('PASS', 'FAIL', 'NOT_RUN')) {
     $counts[$status] = @($results | Where-Object Status -eq $status).Count
@@ -133,7 +152,7 @@ $dirty = [bool](& git -C $S0Root status --porcelain)
     recordedAtUtc = [DateTime]::UtcNow.ToString('o'); acceptance = $acceptance; counts = $counts
     results = $results.ToArray()
 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $reportDir 'report.json') -Encoding UTF8
-$summary = @("S1 $stamp", "Acceptance $acceptance", "PASS $($counts.PASS) | FAIL $($counts.FAIL) | NOT_RUN $($counts.NOT_RUN)", '')
+$summary = @("$($stage.ToUpperInvariant()) $stamp", "Acceptance $acceptance", "PASS $($counts.PASS) | FAIL $($counts.FAIL) | NOT_RUN $($counts.NOT_RUN)", '')
 $summary += $results | ForEach-Object {
     '{0,-7} {1,-4} {2,-7} {3} {4}' -f $_.status, $_.architecture, $_.configuration, $_.name, $_.detail
 }

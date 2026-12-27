@@ -1,4 +1,5 @@
 #include "schema.hpp"
+#include "workflow.hpp"
 #include "window.hpp"
 #include "journal.hpp"
 
@@ -68,7 +69,8 @@ public:
                 Json reply;
                 try { reply = success(handle(command, pid)); }
                 catch (const std::exception& error) { reply = failure(cause(error), error.what()); }
-                if (dropSubmitReply_ && command.at("op") == Json("submit") && reply.at("ok").boolean()) {
+                if (dropSubmitReply_ && (command.at("op") == Json("submit") ||
+                        command.at("op") == Json("submit-workflow")) && reply.at("ok").boolean()) {
                     dropSubmitReply_ = false;
                     continue;
                 }
@@ -170,6 +172,7 @@ private:
             return Json::object();
         }
         if (op == "submit" || op == "inspect") return start(args, op == "submit", caller);
+        if (op == "submit-workflow" || op == "check-workflow") return workflow(args, op == "submit-workflow", caller);
         throw Error("Unsupported", "unknown Agent request");
     }
 
@@ -185,7 +188,67 @@ private:
         throw Error("NotFound", "unknown task or inspection");
     }
 
-    Json start(const Json& args, bool formal, DWORD caller) {
+    std::string workflowTarget(const Json& definition) {
+        const auto image = wide(definition.at("image").string());
+        const auto klass = definition.at("class").string();
+        const auto caption = definition.find("titleContains");
+        std::string match;
+        const auto rows = windows_.list();
+        require(rows.items().size() < 100, "Ambiguous", "window search exceeded its safe enumeration limit");
+        for (const auto& row : rows.items()) {
+            if (_wcsicmp(wide(row.at("process").string()).c_str(), image.c_str()) != 0 ||
+                row.at("class") != Json(klass) || (caption && row.at("title").string().find(caption->string()) == std::string::npos))
+                continue;
+            require(match.empty(), "Ambiguous", "multiple windows match the project target");
+            match = row.at("id").string();
+        }
+        return match;
+    }
+
+    Json workflow(const Json& args, bool formal, DWORD caller) {
+        for (const auto& field : args.fields())
+            require(field.first == "project" || field.first == "flow" || field.first == "inputs" ||
+                    (formal ? field.first == "id" : field.first == "step"), "InvalidProject", "unexpected workflow request field");
+        if (formal) {
+            const auto id = textField(args, "id", 50);
+            require(validId(id), "InvalidField", "invalid request identifier");
+            auto previous = journal_->find(id);
+            if (!previous.null()) {
+                require(previous.at("request") == args, "Conflict", "request identifier reused with different content");
+                return previous;
+            }
+        }
+        auto plan = compileWorkflow(args.at("project"), textField(args, "flow", 50), args.at("inputs"));
+        require(!active_ && lease_.empty(), "Busy", "desktop is reserved");
+        require(!storageBlocked_ && !quarantined(), "Quarantined", "desktop requires resource review");
+        auto target = workflowTarget(plan.at("targetSpec"));
+        if (!formal) {
+            require(!target.empty(), "NoTarget", "project target is not open");
+            const auto index = static_cast<size_t>(intField(args, "step", 0, maxWorkflowSteps - 1));
+            require(index < plan.at("steps").items().size(), "InvalidProject", "step does not exist");
+            return start(Json::object({{"plan", Json::object({{"target", target}, {"mode", "workflow-check"},
+                {"step", plan.at("steps").items()[index]}})}}), false, caller);
+        }
+        require(!target.empty() || plan.at("waitWindowMs").number() > 0, "NoTarget", "project target is not open");
+        plan["target"] = target;
+        return start(Json::object({{"id", args.at("id")}, {"plan", plan}}), true, caller, &args);
+    }
+
+    void bindTarget(Run& run, const std::string& targetId) {
+        run.target = windows_.resolve(targetId);
+        if (testing_) require(_wcsicmp(run.target.image.c_str(), platform::sibling(L"AutomationMockTarget.exe").c_str()) == 0,
+                              "AccessDenied", "isolated test Agent may only automate its mock target");
+        run.targetProcess.reset(OpenProcess(SYNCHRONIZE, FALSE, run.target.pid));
+        require(run.targetProcess && WaitForSingleObject(run.targetProcess.get(), 0) == WAIT_TIMEOUT,
+                "WindowStale", "target exited before task acceptance");
+    }
+
+    const Json& planOf(const Run& run) const {
+        const auto compiled = run.record.find("workflowPlan");
+        return compiled ? *compiled : run.record.at("request").at("plan");
+    }
+
+    Json start(const Json& args, bool formal, DWORD caller, const Json* workflowRequest = nullptr) {
         for (const auto& field : args.fields()) {
             require(field.first == "plan" || (formal ? field.first == "id" || field.first == "testFault"
                                                     : field.first == "lease"), "Protocol", "unexpected task request field");
@@ -193,7 +256,7 @@ private:
         const auto& snapshot = args.at("plan");
         const auto id = formal ? textField(args, "id", 50) : utf8(uniqueName());
         require(validId(id), "InvalidField", "invalid request identifier");
-        if (formal) {
+        if (formal && !workflowRequest) {
             auto previous = journal_->find(id);
             if (!previous.null()) {
                 require(previous.at("request") == args, "Conflict", "request identifier reused with different content");
@@ -203,10 +266,7 @@ private:
         }
         require(!active_, "Busy", "desktop already has an execution or inspection");
         require(!storageBlocked_ && (!quarantined() || !formal), "Quarantined", "desktop requires resource review");
-        const auto targetId = textField(snapshot, "target", 48);
-        const auto target = windows_.resolve(targetId);
-        if (testing_) require(_wcsicmp(target.image.c_str(), platform::sibling(L"AutomationMockTarget.exe").c_str()) == 0,
-                              "AccessDenied", "isolated test Agent may only automate its mock target");
+        const auto targetId = textField(snapshot, "target", 48, workflowRequest != nullptr);
         if (!formal && snapshot.at("mode").string() == "pick") {
             require(caller == leaseOwner_ && !lease_.empty() && targetId == leaseTarget_
                     && lease_ == textField(args, "lease", 50),
@@ -217,24 +277,27 @@ private:
         }
         auto run = std::make_shared<Run>();
         win(run->cancellation != nullptr, "create task cancellation event");
-        run->target = target;
-        run->targetProcess.reset(OpenProcess(SYNCHRONIZE, FALSE, target.pid));
-        require(run->targetProcess && WaitForSingleObject(run->targetProcess.get(), 0) == WAIT_TIMEOUT,
-                "WindowStale", "target exited before task acceptance");
+        if (!targetId.empty()) bindTarget(*run, targetId);
         run->formal = formal;
-        run->end = deadline(formal ? static_cast<DWORD>(intField(snapshot, "timeoutMs", 500, 15000)) : 3500);
+        run->end = deadline(formal ? static_cast<DWORD>(intField(snapshot, "timeoutMs", 500,
+            workflowRequest ? maxWorkflowMs : 15000)) : 3500);
         if (hasField(args, "testFault")) {
-            require(testing_ && _wcsicmp(target.image.c_str(), platform::sibling(L"AutomationMockTarget.exe").c_str()) == 0,
+            require(testing_ && _wcsicmp(run->target.image.c_str(), platform::sibling(L"AutomationMockTarget.exe").c_str()) == 0,
                     "AccessDenied", "fault injection requires an isolated test Agent and the S0 fixture");
             run->fault = textField(args, "testFault", 32);
             require(run->fault == "block-before" || run->fault == "crash-after" || run->fault == "block-after"
                     || run->fault == "cleanup-failure", "InvalidField", "unknown fixture fault");
         }
         run->record = Json::object({{"v", 1}, {"id", id}, {"execution", utf8(uniqueName())},
-            {"request", args}, {"targetSnapshot", target.toJson()}, {"received", utc()},
+            {"request", workflowRequest ? *workflowRequest : args},
+            {"targetSnapshot", targetId.empty() ? Json{} : run->target.toJson()}, {"received", utc()},
             {"status", "Queued"}, {"resource", "Occupied"},
             {"business", "NotApplicable"}, {"actions", Json::array()}, {"intents", Json::array()},
             {"verification", Json::object({{"status", hasField(snapshot, "verify") ? "Pending" : "NotRequired"}})}});
+        if (workflowRequest) {
+            run->record["workflowPlan"] = snapshot;
+            run->record["outputs"] = Json::object();
+        }
         persist(*run);
         if (!formal) {
             if (probes_.size() >= 100) probes_.clear();
@@ -255,9 +318,9 @@ private:
     }
 
     void authorize(Run& run, Pipe& pipe, const Json& args) {
-        const auto& plan = run.record.at("request").at("plan");
+        const auto& plan = planOf(run);
         const auto& steps = plan.at("steps").items();
-        const auto index = static_cast<size_t>(intField(args, "index", 0, 7));
+        const auto index = static_cast<size_t>(intField(args, "index", 0, maxWorkflowSteps - 1));
         require(run.formal && !run.outstanding && index == run.record.at("actions").items().size() && index < steps.size(),
                 "Protocol", "unexpected action intent");
         const auto& action = steps.at(index).at("action").string();
@@ -268,7 +331,7 @@ private:
             require(baseline && ((!requiresTransition(plan) && !changeVerification(*verification)) ||
                     observationValue(*baseline)), "VerificationUnknown", "action requires a trustworthy baseline");
         }
-        windows_.resolve(run.record.at("request").at("plan").at("target").string());
+        windows_.resolve(plan.at("target").string());
         run.outstanding = true;
         const auto permit = utf8(uniqueName());
         run.record["intents"].items().push_back(Json::object({{"index", static_cast<int>(index)},
@@ -278,8 +341,9 @@ private:
     }
 
     void acceptStep(Run& run, Pipe& pipe, const Json& args) {
-        const auto index = static_cast<size_t>(intField(args, "index", 0, 7));
-        const auto& steps = run.record.at("request").at("plan").at("steps").items();
+        const auto index = static_cast<size_t>(intField(args, "index", 0, maxWorkflowSteps - 1));
+        const auto& plan = planOf(run);
+        const auto& steps = plan.at("steps").items();
         require(run.formal && index == run.record.at("actions").items().size() && index < steps.size(),
                 "Protocol", "unexpected step result");
         const auto& result = args.at("result");
@@ -296,6 +360,13 @@ private:
         run.releaseFailed |= !result.at("inputReleased").boolean();
         run.outstanding = false;
         run.record["actions"].items().push_back(result);
+        if (const auto name = steps[index].find("output")) {
+            for (const auto& selected : plan.at("outputs").items()) {
+                if (selected != *name) continue;
+                if (const auto value = observationValue(result.at("detail")))
+                    run.record["outputs"][name->string()] = *value;
+            }
+        }
         persist(run);
         pipe.send(success(), run.end, run.cancellation.get());
     }
@@ -304,11 +375,14 @@ private:
         Json snapshot, identity;
         {
             std::lock_guard guard(mutex_);
-            snapshot = run.record.at("request").at("plan");
+            snapshot = planOf(run);
             identity = run.record.at("execution");
         }
+        const auto now = GetTickCount64();
+        require(now < run.end, "TimedOut", "execution deadline elapsed before Worker handshake");
         pipe.send(request("start", Json::object({{"target", run.target.toJson()}, {"plan", snapshot},
             {"formal", run.formal}, {"execution", identity}, {"fault", run.fault},
+            {"budgetMs", static_cast<int64_t>(run.end - now)},
             {"job", run.record.at("job")}})), run.end, run.cancellation.get());
         auto hello = pipe.receive(run.end, run.cancellation.get(), run.targetProcess.get());
         require(hello.at("op").string() == "hello" && hello.at("args").at("execution") == identity &&
@@ -332,6 +406,15 @@ private:
                         run.record.at("actions").items().empty() && !hasField(run.record.at("verification"), "before"),
                         "Protocol", "unexpected baseline event");
                 run.record["verification"]["before"] = args.at("observation");
+                persist(run);
+                pipe.send(success(), run.end, run.cancellation.get());
+            } else if (op == "progress") {
+                const auto index = static_cast<size_t>(intField(args, "index", 0, maxWorkflowSteps - 1));
+                const auto& steps = snapshot.at("steps").items();
+                require(run.formal && snapshot.find("targetSpec") && index == run.record.at("actions").items().size()
+                        && index < steps.size() && !run.outstanding, "Protocol", "unexpected workflow progress");
+                run.record["progress"] = Json::object({{"index", static_cast<int>(index)},
+                    {"total", static_cast<int>(steps.size())}, {"step", steps[index].at("stepId")}});
                 persist(run);
                 pipe.send(success(), run.end, run.cancellation.get());
             } else if (op == "intent") authorize(run, pipe, args);
@@ -368,6 +451,37 @@ private:
         std::string error, errorCode;
         std::unique_ptr<platform::ManagedProcess> worker;
         try {
+            if (!run.target.hwnd) {
+                Json definition;
+                ULONGLONG waitUntil;
+                const auto waitingSince = GetTickCount64();
+                {
+                    std::lock_guard guard(mutex_);
+                    const auto& plan = planOf(run);
+                    definition = plan.at("targetSpec");
+                    waitUntil = (std::min)(run.end, deadline(static_cast<DWORD>(plan.at("waitWindowMs").number())));
+                    run.record["status"] = "WaitingForWindow";
+                    run.record["progress"] = Json::object({{"index", 0},
+                        {"total", static_cast<int>(plan.at("steps").items().size())},
+                        {"step", plan.at("steps").items().front().at("stepId")}});
+                    persist(run);
+                }
+                for (;;) {
+                    require(WaitForSingleObject(run.cancellation.get(), 0) == WAIT_TIMEOUT, "Cancelled", "window wait cancelled");
+                    const auto targetId = workflowTarget(definition);
+                    if (!targetId.empty()) {
+                        std::lock_guard guard(mutex_);
+                        bindTarget(run, targetId);
+                        run.record["targetSnapshot"] = run.target.toJson();
+                        run.record["workflowPlan"]["target"] = targetId;
+                        run.record["workflowPlan"]["windowWaitElapsedMs"] = static_cast<int64_t>(GetTickCount64() - waitingSince);
+                        persist(run);
+                        break;
+                    }
+                    require(GetTickCount64() < waitUntil, "TimedOut", "project target did not appear before its deadline");
+                    WaitForSingleObject(run.cancellation.get(), 60);
+                }
+            }
             bool grantForeground = false;
             {
                 std::lock_guard guard(mutex_);
@@ -375,7 +489,7 @@ private:
                 run.record["status"] = "Preparing";
                 run.record["job"] = utf8(L"Local\\AutomationStudio.Worker." + uniqueName());
                 if (run.formal) {
-                    const auto& steps = run.record.at("request").at("plan").at("steps").items();
+                    const auto& steps = planOf(run).at("steps").items();
                     grantForeground = std::any_of(steps.begin(), steps.end(), [](const Json& step) {
                         return step.at("action").string() == "ActivateWindow";
                     });

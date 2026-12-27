@@ -1,6 +1,8 @@
 #include "local.hpp"
 #include "schema.hpp"
 #include "studio_ids.hpp"
+#include "project_view.hpp"
+#include "workflow.hpp"
 
 #include <commctrl.h>
 
@@ -239,6 +241,7 @@ public:
         background_.stop();
         if (font_) DeleteObject(font_);
     }
+    bool dialog(MSG& message) const { return projects_.dialog(message); }
 
 private:
     HWND h(int id) const { return controls_.at(id); }
@@ -283,6 +286,7 @@ private:
         button(highlight, L"高亮控件");
         button(save, L"保存元素");
         button(stop, L"停止任务");
+        button(project, L"项目与流程");
         add(header, L"STATIC", L"Agent 正在连接", SS_LEFT);
         edit(windowSearch, L"按进程、PID、标题或类名筛选");
         add(enabledOnly, L"BUTTON", L"仅启用", BS_AUTOCHECKBOX | WS_TABSTOP);
@@ -388,7 +392,8 @@ private:
         const int left = w * 43 / 100, x = left + 20, right = w - x - 12;
         const int bottom = height - 138, detailHeight = std::max(85, bottom - 265);
         for (int i = 0; i < 5; ++i) put(refresh + i, 12 + i * 106, 10, 98, 29);
-        put(header, 551, 14, w - 565, 24);
+        put(project, 542, 10, 103, 29);
+        put(header, 656, 14, w - 670, 24);
         put(windowSearch, 12, 48, left - 82, 25); put(enabledOnly, left - 62, 48, 73, 25);
         put(windows, 12, 80, left, 122);
         put(searchText, 12, 210, left - 129, 25); put(searchTree, left - 111, 210, 62, 25);
@@ -702,7 +707,9 @@ private:
                 const auto& code = error.code;
                 if (code == "Busy" || code == "Quarantined" || code == "InvalidTask" ||
                     code == "InvalidField" || code == "InvalidRule" || code == "WindowStale" ||
-                    code == "VerificationRequired" || code == "AccessDenied" || code == "Unsupported")
+                    code == "VerificationRequired" || code == "AccessDenied" || code == "Unsupported" ||
+                    code == "InvalidProject" || code == "InvalidJson" || code == "NoTarget" ||
+                    code == "Ambiguous" || code == "Conflict" || code == "Version" || code == "Limit")
                     return Json::object({{"rejected", error.what()}});
                 throw;
             }
@@ -711,6 +718,7 @@ private:
             if (!error.empty()) log(L"提交结果未知，保留原任务 " + wide(activeTask_));
             else if (const auto rejected = data.find("rejected")) {
                 log(L"提交被明确拒绝  " + wide(rejected->string()));
+                if (pending_.at("op") == Json("submit-workflow")) projects_.update(L"提交被明确拒绝，请查看日志");
                 saveSubmission(Json{});
                 activeTask_.clear();
             } else {
@@ -784,6 +792,22 @@ private:
         lastState_ = label;
         set(header, L"Agent 已连接   ·   Worker " +
             (record.find("workerPid") ? shown(record.at("workerPid")) : L"准备") + L"   ·   " + wide(state));
+        if (hasField(record, "workflowPlan")) {
+            if (lastWorkflow_ != id) {
+                lastWorkflow_ = id;
+                log(L"流程执行参数 " + wide(record.at("workflowPlan").at("inputs").dump()));
+            }
+            auto status = wide(state);
+            if (const auto progress = record.find("progress")) {
+                status += L"  " + std::to_wstring(progress->at("index").number() + 1) + L"/" +
+                          shown(progress->at("total")) + L"  " + shown(progress->at("step"));
+            }
+            const auto& steps = record.at("actions").items();
+            if (!steps.empty() && steps.back().find("durationMs"))
+                status += L"   上一步 " + shown(steps.back().at("durationMs")) + L" ms";
+            if (terminal(state)) status += L"  " + wide(record.at("outputs").dump());
+            projects_.update(status);
+        }
         if (terminal(state)) {
             log(L"业务 " + shown(record.at("business")) + L"   资源 " + shown(record.at("resource")));
             for (const auto& result : record.at("actions").items())
@@ -791,10 +815,67 @@ private:
             if (const auto reason = record.find("reason"); reason && !reason->string().empty())
                 log(L"结果 " + wide(reason->string()));
             log(L"验证 " + wide(record.at("verification").dump()));
+            if (const auto outputs = record.find("outputs")) log(L"流程输出 " + wide(outputs->dump()));
             if (!pending_.null()) saveSubmission(Json{});
             activeTask_.clear();
             updateActions();
         }
+    }
+    void cancelActive() {
+        if (activeTask_.empty()) return;
+        const auto id = activeTask_;
+        rpc(request("cancel", Json::object({{"id", id}})),
+            [this, id](Json data, const std::string& error) {
+                if (id != activeTask_) return;
+                if (error.empty()) taskState(data);
+                else log(wide(error));
+            });
+    }
+    void openProject() {
+        auto spec = Json::object({{"image", "AutomationMockTarget.exe"}, {"class", "AutomationMockTarget.S0"}});
+        for (const auto& row : rows_.items()) {
+            if (row.at("id") != Json(target_)) continue;
+            spec = Json::object({{"image", row.at("process")}, {"class", row.at("class")}});
+            break;
+        }
+        auto elements = Json::object();
+        for (const auto& [name, rule] : resources_) {
+            if (elements.fields().size() >= 32) break;
+            if (validId(name)) elements[name] = rule;
+        }
+        auto flow = Json::object({{"id", "main"}, {"name", "主流程"}, {"inputs", Json::object()},
+            {"outputs", Json::array()}, {"timeoutMs", 8000}, {"onError", "Stop"},
+            {"steps", Json::array({Json::object({{"id", "window"}, {"action", "FindWindow"}})})}});
+        auto seed = Json::object({{"v", 1}, {"name", "新项目"}, {"version", "1.0"}, {"target", spec},
+            {"elements", elements}, {"flows", Json::array({flow})}});
+        projects_.open(window_, [this](Json args, bool check) {
+            if (args.null()) { cancelActive(); return; }
+            stopOutline();
+            if (check) {
+                const auto scope = scope_;
+                projects_.update(L"正在请求单步校验");
+                background_.post([scope, args] {
+                    const auto opened = call(scope, request("check-workflow", args));
+                    const auto id = opened.at("id").string();
+                    Json record;
+                    require(poll(4300, [&] {
+                        record = call(scope, request("status", Json::object({{"id", id}})), 950);
+                        return terminal(record.at("status").string());
+                    }), "TimedOut", "workflow inspection deadline");
+                    require(record.at("status") == Json("Succeeded"), "InspectionFailed", record.at("reason").string().c_str());
+                    return record.at("data");
+                }, [this](Json data, const std::string& error) {
+                    const bool ready = error.empty() &&
+                        (!hasField(data, "status") || data.at("status") == Json("Available"));
+                    projects_.update(ready ? L"步骤预检通过" : L"步骤预检失败，请查看日志");
+                    log(L"步骤预检 " + wide(error.empty() ? data.dump().substr(0, 2200) : error));
+                });
+                return;
+            }
+            args["id"] = utf8(uniqueName());
+            beginSubmission(request("submit-workflow", std::move(args)), true);
+            projects_.update(L"正在提交到 Agent");
+        }, std::move(seed));
     }
     void startPick() {
         if (!lease_.empty()) { finishPick(true); return; }
@@ -981,6 +1062,7 @@ private:
                 });
                 break;
             case run: submit(); break;
+            case project: openProject(); break;
             case history:
                 rpc(request("status", Json::object({{"id", utf8(controlText(h(recoveryText)))}})),
                     [this](Json data, const std::string& error) {
@@ -1004,17 +1086,7 @@ private:
             case retryOriginal:
                 if (statusMissing_ && !pending_.null()) beginSubmission(pending_, false);
                 break;
-            case stop:
-                if (!activeTask_.empty()) {
-                    const auto task = activeTask_;
-                    rpc(request("cancel", Json::object({{"id", task}})),
-                        [this, task](Json data, const std::string& error) {
-                            if (task != activeTask_) return;
-                            if (error.empty()) taskState(data);
-                            else log(wide(error));
-                        });
-                }
-                break;
+            case stop: cancelActive(); break;
             }
         }
     }
@@ -1032,13 +1104,14 @@ private:
     Json path_ = Json::array(), route_ = Json::array(), picked_ = Json::array();
     Json pending_;
     std::vector<std::string> windowIds_;
-    std::string target_, lease_, activeTask_, lastState_;
+    std::string target_, lease_, activeTask_, lastState_, lastWorkflow_;
     std::wstring log_;
     unsigned revision_ = 0;
     bool picking_ = false, highlighting_ = false, statusPending_ = false, submitting_ = false;
     bool pendingBlocked_ = false, statusMissing_ = false;
     ULONGLONG showUntil_ = 0, nextStatus_ = 0;
     Border outline_;
+    ProjectView projects_;
     Background background_;
 };
 
@@ -1093,7 +1166,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         MSG message{};
         BOOL read;
         while ((read = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-            if (!IsDialogMessageW(window, &message)) {
+            if (!application.dialog(message) && !IsDialogMessageW(window, &message)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

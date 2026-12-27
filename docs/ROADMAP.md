@@ -44,7 +44,19 @@ S0 探针的监督进程将整棵测试进程树绑定到 Kill-on-close Job，�
 - 评估了 SQLite 的本地事务和公共领域许可。S1 当前记录由单进程写入，每个请求的去重、快照、许可和结果可以放在同一个原子替换文件中，因此采用 Windows 文件 API。后续引入数据库时仍需单独验证具体版本及部署目标。[SQLite 官方许可](https://sqlite.org/copyright.html)
 - Windows 7 静态检查扩展到 S1 的三个正式 EXE 和集成测试程序。能力检测保留 S0 的 DPI 回退。Windows 7 SP1、Windows 10 实机与多屏验证继续延期。
 - Windows 11 x64 26H2 的 x86 和 x64 Debug、Release 均通过本地构建。四种配置各跑七组 S1 集成回归，覆盖 Studio 到模拟目标的正式操作链、同进程窗口重建、目标重启、十项动作、歧义和回显拒绝、Studio 退出、Worker 崩溃及阻塞、Agent 重启、取消、目标丢失和清理失败隔离。高亮在 1920×1080、144 DPI 下验证，命中测试点仍能到达模拟控件。
-- S1 每桌面并行受理一个执行或检查会话，资源已占用时返回 Busy。元素树按 24 项分页，搜索和定位有限额。异常隔离需要人工复核，S1 暂无解除隔离界面。验证结果和产品操作步骤见 [README](../README.md#s1-最小工具)。
+- S1 每桌面受理一个执行或检查会话，资源已占用时返回 Busy。元素树按 24 项分页，搜索和定位有限额。验证结果和操作步骤见 [README](../README.md#s1-最小工具)。
+
+## S1.1 验收
+
+- 本地验收基线和远端 main 快进提交均为 `48797eed94815529d73d20de2946005ca459f868`。
+- Windows 11 上 x86、x64 的 Debug、Release 均构建通过。S0 为 110 PASS、0 FAIL、6 NOT_RUN，S1 与 S1.1 为 69 PASS、0 FAIL、3 NOT_RUN。统计包括环境、构建、静态和运行项目。
+- 新增实测覆盖操作前状态、重复启动、响应丢失与重连、270 条旧历史归档、重启后去重、隔离复核及低完整性 IPC 拒绝。Windows 7 SP1、Windows 10 实机及多显示器继续延期。
+
+## S2 验收
+
+- 四种构建分别运行合成流程、异常流程和 Studio 项目编辑测试。真实应用用例在 x64 Release 运行，使用记事本的专用临时文档，核实新进程中的定位规则复用和实际文件内容。
+- Windows 7 静态检查覆盖新增的系统导入和四种构建。项目文件对话框从 Windows 自带 Comdlg32 直接导入，相关 API 的最低客户端均早于 Windows 7。[打开对话框](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-getopenfilenamew)、[保存对话框](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-getsavefilenamew)、[对话框错误](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-commdlgextendederror)。
+- 工业软件需按实际应用独立验收。候选版本操作和报告路径见 [README](../README.md#s2-项目与顺序流程)。
 
 ## 实施约束
 
@@ -60,8 +72,8 @@ S0 探针的监督进程将整棵测试进程树绑定到 Kill-on-close Job，�
 - [x] README 与总体架构设计
 - [x] S0-A、S0-B 当前阶段验收。多屏因设备条件未运行
 - [ ] S0-C Windows 7 SP1、Windows 10 实机验证
-- [x] S1 最小工具本地自动化验收，待人工验收
-- [ ] S2 真实场景
+- [x] S1 与 S1.1 本地自动化验收，已合入 main
+- [ ] S2 真实场景人工验收
 - [ ] S3 V1 平台化
 
 S0 产物和运行方式见 [README](../README.md#s0-技术验证)。S0 静态结论覆盖当前探针，正式产品的工具链和第三方依赖仍需独立审查。

@@ -1,4 +1,5 @@
 #include "uia.hpp"
+#include "workflow.hpp"
 #include "schema.hpp"
 
 #include <oleacc.h>
@@ -445,6 +446,26 @@ Json Automation::runStep(const Json& step, const std::function<void()>& authoriz
             sent = true;
             SetForegroundWindow(target_.hwnd);
             require(GetForegroundWindow() == target_.hwnd, "Focus", "Windows did not grant foreground");
+        } else if (action == "Shortcut") {
+            driver = "SendInput";
+            require(step.at("value") == Json("Save"), "Unsupported", "unknown shortcut");
+            guardInput();
+            authorize();
+            guardInput();
+            INPUT keys[4]{};
+            for (auto& event : keys) event.type = INPUT_KEYBOARD;
+            keys[0].ki.wVk = keys[3].ki.wVk = VK_CONTROL;
+            keys[1].ki.wVk = keys[2].ki.wVk = 'S';
+            keys[2].ki.dwFlags = keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
+            const UINT count = SendInput(ARRAYSIZE(keys), keys, sizeof(INPUT));
+            sent = count != 0;
+            if (count != ARRAYSIZE(keys)) {
+                if (count > 0) {
+                    const UINT first = count == 2 ? 2 : 3;
+                    releasesConfirmed = SendInput(4 - first, keys + first, sizeof(INPUT)) == 4 - first;
+                }
+                throw Error("PartialInput", "Save shortcut input was incomplete");
+            }
         } else {
             element = locate(step.at("rule"));
             const HWND native = nativeWindow(element);
@@ -579,9 +600,16 @@ Json Automation::runStep(const Json& step, const std::function<void()>& authoriz
     }
 }
 
+void Automation::requireIndependent(const Json& verification, const Json& step) {
+    const auto& action = step.at("action").string();
+    if (usesArtifact(verification) || (action != "SetValue" && action != "SendKeys")) return;
+    require(!equal(locate(verification.at("rule")), locate(step.at("rule"))), "VerificationRequired",
+            "input echo cannot verify a side-effecting task");
+}
+
 void Automation::validateVerification(const Json& plan) {
     const auto verification = plan.find("verify");
-    if (!verification) return;
+    if (!verification || usesArtifact(*verification)) return;
     const auto verifyAt = locate(verification->at("rule"));
     for (const auto& step : plan.at("steps").items()) {
         const auto& action = step.at("action").string();
@@ -591,11 +619,81 @@ void Automation::validateVerification(const Json& plan) {
     }
 }
 
+Json Automation::windowObservation() {
+    checkTarget(target_, false);
+    return observed(true);
+}
+
+Json Automation::checkStep(const Json& step) {
+    if (const auto condition = step.find("condition")) return observe(*condition);
+    const auto rule = step.find("rule");
+    if (!rule) return windowObservation();
+    const auto element = locate(*rule);
+    const auto& action = step.at("action").string();
+    if (action == "GetValue" || action == "ReadProperty") {
+        const auto port = runStep(step, [] { throw Error("Protocol", "inspection must not request permission"); });
+        return port.at("detail");
+    }
+    auto path = trail(element);
+    const auto& node = path.items().back();
+    if (dispatches(action)) requireOperable(element);
+    const auto native = nativeWindow(element);
+    if (action == "SetValue") require(node.at("writable").boolean(), "Unsupported", "control has no writable value");
+    else if (action == "Select")
+        require(mode<IUIAutomationSelectionItemPattern>(element, UIA_SelectionItemPatternId) != nullptr,
+                "Unsupported", "control has no selection action");
+    else if (action == "Toggle")
+        require(mode<IUIAutomationTogglePattern>(element, UIA_TogglePatternId) != nullptr,
+                "Unsupported", "control has no toggle action");
+    else if (action == "Invoke")
+        require(mode<IUIAutomationInvokePattern>(element, UIA_InvokePatternId) != nullptr || native,
+                "Unsupported", "control has no accessible invocation route");
+    else if (action == "DoubleClick" || (action == "Click" &&
+             !mode<IUIAutomationInvokePattern>(element, UIA_InvokePatternId) && klass(native) != L"Button"))
+        require(observationValue(node.at("properties").at("BoundingRectangle")) != nullptr,
+                "Unavailable", "control has no usable hit rectangle");
+    return Json::object({{"trail", std::move(path)}});
+}
+
+namespace {
+
+std::string readArtifact(const Json& description) {
+    wchar_t buffer[MAX_PATH]{};
+    const DWORD length = GetTempPathW(ARRAYSIZE(buffer), buffer);
+    require(length > 0 && length < ARRAYSIZE(buffer), "Artifact", "temporary directory is unavailable");
+    const auto folder = std::wstring(buffer, length) + L"WindowsAutomationStudio-Workflow";
+    const Handle root(CreateFileW(folder.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    const auto safeHandle = [](HANDLE handle, bool directory) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        return GetFileInformationByHandle(handle, &info) &&
+               !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+               ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) == directory &&
+               (directory || (info.nNumberOfLinks == 1 && info.nFileSizeHigh == 0 && info.nFileSizeLow <= 4096));
+    };
+    require(root != nullptr && safeHandle(root.get(), true), "Artifact", "workflow artifact directory is unavailable");
+    const auto path = folder + L"\\" + wide(description.at("artifact").string());
+    const Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    require(file != nullptr && safeHandle(file.get(), false), "Artifact", "workflow artifact is inaccessible");
+    char bytes[4097]{};
+    DWORD count = 0;
+    require(ReadFile(file.get(), bytes, sizeof(bytes), &count, nullptr) && count <= 4096,
+            "Artifact", "workflow artifact could not be read within its limits");
+    std::string text(bytes, count);
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+    require(text.find('\0') == std::string::npos, "Artifact", "workflow artifact is not UTF-8 text");
+    wide(text);
+    return text;
+}
+
+} // namespace
+
 Json Automation::observe(const Json& description) {
     try {
         checkTarget(target_, false);
-        const auto element = locate(description.at("rule"));
-        auto result = property(element, textField(description, "property", 32));
+        auto result = usesArtifact(description) ? observed(readArtifact(description)) :
+            property(locate(description.at("rule")), textField(description, "property", 32));
         result["sampleTick"] = static_cast<int64_t>(GetTickCount64());
         return result;
     } catch (const Error& error) {

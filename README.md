@@ -207,7 +207,7 @@ AI 作为辅助能力，不替代确定性执行引擎及安全权限管理。
 
 ## 11. 当前项目状态
 
-项目已进入 S1 最小工具阶段，尚未正式发布。
+当前开发候选版本为 v0.2.0。S1.1 已完成本地门禁并合入 main。S2 在独立开发分支等待人工验收。
 
 当前优先目标：
 
@@ -264,6 +264,31 @@ Agent 的任务记录与 Studio 的元素资源分别保存于当前用户的 Wi
 Studio 在发送前写入请求 ID 和完整请求。重开后自动查询同一 ID。只有 Agent 明确表示查无此请求时，才可选择「重发原请求」。终态任务归档后可通过「查任务」按 ID 查询，归档记录仍参与请求去重。
 
 通过「查看隔离」检查关联任务、Worker、业务状态和清理证据。输入复核原因后点「复核解除」，选择由 Worker 回读控件并确认，或确认已经人工核实外部业务状态。Agent 仍须确认旧进程及 Job 树退出、桌面可用和输入空闲，才会持久化解除隔离。
+
+### S2 项目与顺序流程
+
+在 Windows 11 的已解锁桌面运行以下命令。测试期间保持桌面空闲，关闭已有的 Agent 和记事本窗口。S2 脚本执行 S1、S1.1、S2 回归及对应静态导入检查，S0 探针由 S0 脚本运行。实际报告保存在 `out/s2-reports` 和 `out/reports`。
+
+```powershell
+.\scripts\check-environment.ps1
+.\scripts\run-s0-tests.ps1
+.\scripts\run-s2-tests.ps1
+.\scripts\package-s2.ps1 -S0Report <S0的report.json> -S2Report <S2的report.json>
+```
+
+本地候选目录为 `out/releases/v0.2.0/<提交前12位>/`。其中 `x86`、`x64` 分别包含同架构的 AutomationStudio、AutomationAgent、AutomationWorker 和 AutomationMockTarget，目录根包含合成示例、测试报告和 SHA-256 产物清单。Debug 和 Release 构建仍可在 `out/<架构>/<配置>/` 查找。
+
+#### 人工验收流程
+
+1. 从同一架构目录启动 `AutomationMockTarget.exe` 和 `AutomationStudio.exe`。点击「项目与流程」，通过「打开」选择仓库的 [mock-project.json](examples/mock-project.json) 或候选目录里的同名文件。
+2. 选择 `apply-frequency` 流程，再选择定位频率输入框的步骤，点击「验证选中步骤」。查看 Studio 日志中的控件回读。选中步骤后可修改动作、元素及 ID、参数、等待和输出，点击「应用编辑」保存当前步骤。步骤可新建、删除和移动。修改项目元素资源后可点击「同步元素」刷新下拉选项。
+3. 在「本次运行输入」填入 `{"frequency":1575.42}`，点击「运行流程」。查看进度、耗时、实际输出和验证结果，核对模拟目标的 Applied value。可在模拟目标打开 Delay apply，验证运行会等待实际参数变化。
+4. 使用「另存」保存自己的项目副本，随后可导出并用「导入」重新打开。关闭并重新启动模拟目标，再用同一项目和 `{"frequency":1234.56}` 执行。确认输出与新实例的 Applied value 一致。多个目标窗口匹配时，Agent 会返回歧义错误。
+5. 关闭模拟目标后提交含 WaitWindow 的流程，并在窗口等待期间点击「取消任务」。核对没有派发后续操作。可重新运行并保持目标关闭，检查超时和日志。
+
+项目文件采用 UTF-8 JSON。项目保存目标可执行文件名、窗口类、可选标题片段、元素定位规则及流程。流程通过元素名引用定位规则，通过 `{"input":"frequency"}` 或 `{"output":"previous"}` 引用输入和先前读值。需要把数字用于文本比较时可显式附加 `"as":"text"`。WaitChange 可以用先前步骤输出作为基线。已提交任务使用受理时的配置快照。
+
+真实应用回归使用当前 Windows 自带的记事本和专用临时文件。它从 UIA 控件发现稳定定位规则，在两次进程实例中复用同一项目，保存后直接读取 UTF-8 文件确认实际结果。该用例生成的专用项目和两轮结果保存在 S2 报告目录的 `x64-Release-workflow-notepad`。工业软件、Windows 7 SP1 和 Windows 10 实机、多显示器仍待验证。
 
 ## 12. 安全与隐私
 
