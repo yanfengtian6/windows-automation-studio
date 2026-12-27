@@ -105,7 +105,7 @@ Agent 串行裁决同一任务的状态变更。Created 在受理事务内转为
 
 - 同一交互会话和桌面只允许一个 Agent 调度，重复启动连接现有实例。跨会话共享物理设备需要额外设备互斥，V1 不承诺跨会话调度。
 - 正式任务每次创建一个 Worker。挂起创建，绑定设置了 KILL_ON_JOB_CLOSE 的 Job Object 后再恢复。Agent 独占 Job 句柄，不向 Worker 继承。绑定失败终止未运行的 Worker，禁止降级为无监管执行。
-- Windows 7 不支持嵌套 Job。S0 必测由外部 Job 启动 Agent 的场景。V1 优先附着已运行目标，禁止 Worker 直接创建需要独立存活的客户程序，避免随任务清理而关闭。
+- Windows 7 不支持嵌套 Job。S0-A 测试位于外部 Job 的 Agent 能否建立监管，S0-C 复核 Windows 7 上的安全拒绝。V1 优先附着已运行目标，禁止 Worker 直接创建需要独立存活的客户程序，避免随任务清理而关闭。
 - 进程句柄、控制通道心跳、步骤进展和执行期限分别检查。心跳正常不能延长阻塞步骤的截止时间。超时使用单调时钟，审计使用 UTC。取消和清理各有独立期限。
 - Agent 失联时 Worker 停止新动作并退出。Agent 重启先阻止调度，核对旧实例、进程身份、资源记录及未完成步骤。不能只凭 PID 终止进程。确认旧执行结束后，将失去执行证据的活动任务记为 Interrupted，保留未知副作用。未派发队列重新校验快照、有效期与权限后才可调度。
 
@@ -151,7 +151,9 @@ UIA 使用独立的非窗口 MTA 线程，统一管理对象、事件订阅与�
 
 ## 9. 验证与演进
 
-S0 在 Windows 7 SP1 x86 及 Windows 10 x64 运行 x86 程序两种 P0 环境中验证 C++17、MSVC 运行库、SDK、原生窗口、UIA、MSAA、Win32、输入、IPC、TCP、Job Object 及候选存储。记录系统补丁、工具链、依赖版本和实际加载结果，通过后再锁定。Windows 10 原生 x86/x64、Windows 11 x64 为 P1，Windows 7 SP1 x64 为 P2。统一源码，按运行时能力启用功能。
+S0-A 在 Windows 11 上实际编译 x86、x64 的 Debug 和 Release，并运行原生模拟目标、UIA、MSAA、Win32、SendInput、Named Pipe、回环 TCP 及 Job Object 探针。S0-B 检查 Windows 7 API 基线、工具链、SDK、CRT、C++ 运行库、PE 导入和依赖。S0-A、S0-B 属于当前验收，测试环境、缺失设备和失败项随结果记录。候选存储随正式需求另行验证。
+
+S0-C 延后进行实机验证，优先覆盖 Windows 7 SP1 x86 及 Windows 10 x64 上的 x86 程序两种 P0 环境。S0-C 不阻塞初期开发。正式宣称系统兼容前，必须在对应的系统上验证产物加载和实际运行并记录补丁与依赖版本。Windows 10 原生 x86/x64、Windows 11 x64 为 P1，Windows 7 SP1 x64 为 P2。统一源码，按运行时能力启用功能。各阶段状态见 [开发路线与验收](ROADMAP.md#s0-验收)。
 
 使用独立 AutomationMockTarget 和可替换驱动完成单元、集成与端到端测试。下列为验收条件，尚未实测。
 

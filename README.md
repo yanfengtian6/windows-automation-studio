@@ -219,6 +219,19 @@ AI 作为辅助能力，不替代确定性执行引擎及安全权限管理。
 
 本文描述的功能为项目规划，不代表所有功能已经实现。
 
+### S0 技术验证
+
+使用 Windows PowerShell 5.1，在仓库根目录和已解锁的交互桌面运行以下命令。构建候选为 VS 2022 Build Tools、MSVC v143 14.44.35207、Windows SDK 10.0.26100.0 和 CMake 3.27 或更新版本。默认编译并行数为 2。
+
+    .\scripts\check-environment.ps1
+    .\scripts\run-s0-tests.ps1
+
+仅构建可分别运行 scripts/build-x86.ps1 和 scripts/build-x64.ps1。两者默认构建 Debug、Release。测试脚本支持 -Architecture、-Configuration、-NoBuild 和 -SkipInput。
+
+两个可执行文件位于 out/架构/配置/。可手动打开 AutomationMockTarget.exe 观察参数编辑值、生效值、延迟应用、运行结果、重复名称、菜单、对话框和模拟无响应。测试脚本从同目录启动 AutomationS0Probe.exe，为每个桌面用例创建独立模拟目标。执行输入测试期间请保持桌面空闲。多屏测试需要至少两个显示器，150% 测试需要 DPI 为 144 的显示器。
+
+每次运行在 out/reports 下建立报告目录，保存 report.json、summary.txt、构建日志、探针输出和 PE 审查记录。运行结果区分 PASS、FAIL、NOT_RUN，Windows 7 静态检查和实机运行分别记录。S0 探针只处理合成数据，TCP 仅绑定回环地址。
+
 ## 12. 安全与隐私
 
 - 支持完全离线运行。
