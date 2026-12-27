@@ -37,6 +37,7 @@ SwitchToThread TerminateJobObject TerminateProcess TlsAlloc TlsFree TlsGetValue 
 TryAcquireSRWLockExclusive UnhandledExceptionFilter UnmapViewOfFile VirtualProtect VirtualQuery
 WaitForSingleObject WaitForSingleObjectEx WaitForThreadpoolTimerCallbacks WaitNamedPipeW
 WakeAllConditionVariable WakeConditionVariable WideCharToMultiByte WriteConsoleW WriteFile
+InitializeProcThreadAttributeList DeleteProcThreadAttributeList UpdateProcThreadAttribute QueryInformationJobObject
 '@
     'user32.dll' = @'
 AdjustWindowRectEx AllowSetForegroundWindow AppendMenuW CheckRadioButton ClientToScreen CloseDesktop

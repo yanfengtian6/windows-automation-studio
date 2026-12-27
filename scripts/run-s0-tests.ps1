@@ -21,7 +21,7 @@ $cases = [ordered]@{
     'S0-04' = @('uia', 'uia-cursor')
     'S0-05' = @('win32', 'msaa', 'win32-hang')
     'S0-06' = @('input', 'input-150dpi', 'input-multimonitor')
-    'S0-07' = @('job-normal', 'job-abnormal', 'job-crash', 'job-timeout',
+    'S0-07' = @('probe-cleanup', 'job-normal', 'job-abnormal', 'job-crash', 'job-timeout',
         'job-external', 'job-bind-reject', 'job-target-independent')
     'S0-08' = @('pipe-messages', 'pipe-client-exit', 'pipe-server-exit', 'pipe-timeout',
         'tcp-stream', 'tcp-length', 'tcp-timeout', 'tcp-disconnect')
@@ -38,8 +38,10 @@ try {
 
 function Add-S0Result {
     param($phase, $task, $name, $arch, $config, $status, $detail, $log, $exitCode, $duration)
+    $required = $phase -ne 'S0-C' -and $name -ne 'input-multimonitor'
     $results.Add([pscustomobject]@{
         phase = $phase; task = $task; name = $name; architecture = $arch; configuration = $config
+        required = $required
         status = $status; detail = $detail; log = $log; exitCode = $exitCode; durationMs = $duration
     })
     Write-Host ('{0,-7} {1,-4} {2,-7} {3} {4}' -f $status, $arch, $config, $name, $detail)
@@ -57,7 +59,8 @@ function Invoke-S0Probe {
     $status = 'FAIL'
     try {
         $process.StartInfo.FileName = $probe
-        $process.StartInfo.Arguments = $testName
+        $process.StartInfo.Arguments = "--supervise $testName"
+        $process.StartInfo.RedirectStandardInput = $true
         $process.StartInfo.UseShellExecute = $false
         $process.StartInfo.RedirectStandardOutput = $true
         $process.StartInfo.RedirectStandardError = $true
@@ -67,14 +70,15 @@ function Invoke-S0Probe {
         if (!$started) { throw 'Could not start probe.' }
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
-        if ($process.WaitForExit(22000)) {
+        $process.StandardInput.Close()
+        if ($process.WaitForExit(27000)) {
             $code = $process.ExitCode
             switch ($code) {
                 0 { $status = 'PASS' }
                 77 { $status = 'NOT_RUN' }
             }
         } else {
-            $detail = 'Probe exceeded the 22-second deadline.'
+            $detail = 'Probe supervisor exceeded the 27-second deadline.'
         }
     } catch {
         $detail = $_.Exception.Message
@@ -181,17 +185,19 @@ if ($git -and (Test-Path -LiteralPath (Join-Path $S0Root '.git'))) {
     $statusLines = & $git.Source -C $S0Root status --porcelain
     if ($LASTEXITCODE -eq 0) { $sourceHasChanges = [bool]$statusLines }
 }
+$acceptance = Get-RequiredAcceptance $results
 $report = [ordered]@{
-    schemaVersion = 1; recordedAtUtc = [DateTime]::UtcNow.ToString('o'); gitHead = $head
+    schemaVersion = 2; recordedAtUtc = [DateTime]::UtcNow.ToString('o'); gitHead = $head
     sourceHasChanges = $sourceHasChanges; environment = $windows
-    counts = $counts; results = $results.ToArray()
+    acceptance = $acceptance; counts = $counts; results = $results.ToArray()
 }
 $report | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $reportDir 'report.json')
-$summary = @("S0 $stamp", "PASS $($counts.PASS) | FAIL $($counts.FAIL) | NOT_RUN $($counts.NOT_RUN)", '')
+$summary = @("S0 $stamp", "Acceptance $acceptance", "PASS $($counts.PASS) | FAIL $($counts.FAIL) | NOT_RUN $($counts.NOT_RUN)", '')
 $summary += $results | ForEach-Object {
     ('{0,-7} {1} {2} {3,-4} {4,-7} {5} {6}' -f $_.status, $_.phase, $_.task,
         $_.architecture, $_.configuration, $_.name, $_.detail)
 }
 $summary | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $reportDir 'summary.txt')
 Write-Host "Report directory $reportDir"
-if ($counts.FAIL -gt 0) { exit 1 }
+if ($acceptance -eq 'FAIL') { exit 1 }
+if ($acceptance -eq 'INCOMPLETE') { exit 2 }

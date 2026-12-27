@@ -2,6 +2,12 @@ $S0Root = Split-Path -Parent $PSScriptRoot
 $S0Toolset = '14.44.35207'
 $S0Sdk = '10.0.26100.0'
 
+function Get-RequiredAcceptance($Results) {
+    if ($Results | Where-Object Status -eq 'FAIL') { return 'FAIL' }
+    if ($Results | Where-Object { $_.required -and $_.status -ne 'PASS' }) { return 'INCOMPLETE' }
+    return 'PASS'
+}
+
 function Get-S0Tools {
     $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
     $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
