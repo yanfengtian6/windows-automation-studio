@@ -173,6 +173,13 @@ private:
         if (op == "windows") return windows_.list();
         std::lock_guard guard(mutex_);
         refreshLease();
+        if (op == "version") return Json::object({{"version", "0.3.0"}, {"protocol", 1}, {"projectSchema", 2}});
+        if (op == "validate-workflow") {
+            require(args.fields().size() == 3, "InvalidProject", "unexpected validation fields");
+            const auto plan = compileWorkflow(args.at("project"), textField(args, "flow", 50), args.at("inputs"));
+            return Json::object({{"valid", true}, {"steps", static_cast<int>(plan.at("steps").items().size())},
+                {"flowVersion", plan.at("flowVersion")}});
+        }
         if (op == "ping")
             return Json::object({{"status", active_ ? active_->record.at("status") : Json("Idle")},
                 {"busy", active_ != nullptr}, {"waiting", static_cast<int>(waiting_.size())},

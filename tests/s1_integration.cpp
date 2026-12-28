@@ -904,6 +904,53 @@ void taskStorageFailures(Fixture& test) {
     check(text(GetDlgItem(test.mockWindow, mock::applied)) == mock::initialParameter, "disk failure altered the target");
 }
 
+std::pair<DWORD, Json> cli(Fixture& test, const std::wstring& command) {
+    const auto path = test.directory_ + L"\\cli-" + uniqueName() + L".json";
+    const auto opened = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    win(opened != INVALID_HANDLE_VALUE, "open CLI capture");
+    Handle capture(opened);
+    const auto old = GetStdHandle(STD_OUTPUT_HANDLE);
+    win(SetStdHandle(STD_OUTPUT_HANDLE, capture.get()) != FALSE, "redirect CLI fixture stdout");
+    std::unique_ptr<platform::ManagedProcess> process;
+    try {
+        process = std::make_unique<platform::ManagedProcess>(platform::sibling(L"AutomationCLI.exe"), command,
+                                                            std::vector<HANDLE>{}, true);
+    } catch (...) {
+        SetStdHandle(STD_OUTPUT_HANDLE, old);
+        throw;
+    }
+    win(SetStdHandle(STD_OUTPUT_HANDLE, old) != FALSE, "restore fixture stdout");
+    check(WaitForSingleObject(process->process(), 8000) == WAIT_OBJECT_0, "CLI did not finish");
+    DWORD code = 0;
+    win(GetExitCodeProcess(process->process(), &code) && process->clean(), "verify CLI exit");
+    capture.reset();
+    return {code, Json::parse(fileRead(path))};
+}
+
+void cliClient(Fixture& test) {
+    const auto project = test.directory_ + L"\\project.json";
+    const auto input = test.directory_ + L"\\inputs.json";
+    writeAtomic(project, mockProject().dump());
+    writeAtomic(input, R"({"frequency":156.75})");
+    const auto files = platform::quoted(project) + L" apply-frequency " + platform::quoted(input);
+    check(cli(test, L"version").second.at("data").at("version") == Json("0.3.0"), "CLI version response invalid");
+    check(cli(test, L"validate " + files).second.at("data").at("valid").boolean(), "CLI validation failed");
+    check(cli(test, L"query absent").first == 3, "CLI misclassified a rejected query");
+    const auto slow = test.plan(Json::array({step("GetValue", locator(mock::applied))}), {}, 12000);
+    test.submit("cli-head", slow, "block-before");
+    check(poll(3000, [&] { return test.status("cli-head").at("status") == Json("Running"); }), "head task did not start");
+    const auto timed = cli(test, L"submit " + files + L" cli-waiting --wait 1");
+    check(timed.first == 4 && timed.second.at("id") == Json("cli-waiting") &&
+          test.status("cli-waiting").at("status") == Json("Queued"), "client wait timeout cancelled its task");
+    check(cli(test, L"cancel cli-head").first == 0, "CLI could not cancel active work");
+    const auto result = test.await("cli-waiting");
+    check(result.at("status") == Json("Succeeded") && result.at("outputs").at("actual") == Json("156.75"), "CLI task failed");
+    const auto queried = cli(test, L"query cli-waiting");
+    check(queried.first == 0 && queried.second.at("data") == result &&
+          cli(test, L"history").second.at("data").at("items").items().size() >= 2 &&
+          cli(test, L"isolation").second.at("data").at("holds").items().empty(), "CLI did not report authoritative state");
+}
+
 void journalMigration(const std::wstring& root) {
     ensureDirectory(root);
     const auto legacy = root + L"\\tasks-42-Default";
@@ -1421,6 +1468,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"workflow-loops") workflowLoops(test);
         else if (name == L"task-queue") taskQueue(test);
         else if (name == L"task-storage") taskStorageFailures(test);
+        else if (name == L"cli-client") cliClient(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;
