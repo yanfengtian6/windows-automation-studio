@@ -709,7 +709,7 @@ private:
                     code == "InvalidField" || code == "InvalidRule" || code == "WindowStale" ||
                     code == "VerificationRequired" || code == "AccessDenied" || code == "Unsupported" ||
                     code == "InvalidProject" || code == "InvalidJson" || code == "NoTarget" ||
-                    code == "Ambiguous" || code == "Conflict" || code == "Version" || code == "Limit")
+                    code == "Ambiguous" || code == "Conflict" || code == "Version" || code == "Limit" || code == "QueueFull")
                     return Json::object({{"rejected", error.what()}});
                 throw;
             }

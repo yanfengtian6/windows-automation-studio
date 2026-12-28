@@ -5,6 +5,7 @@
 #include "flow_logic.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <thread>
 
 namespace s1 {
@@ -30,6 +31,7 @@ struct Run {
     bool releaseFailed = false;
     bool finalizing = false;
     ULONGLONG end = 0;
+    ULONGLONG admissionEnd = 0;
     Handle cancellation{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
 };
 
@@ -63,9 +65,14 @@ public:
 
     void serve() {
         while (!stopping_) {
+            {
+                std::lock_guard guard(mutex_);
+                refreshLease();
+                schedule();
+            }
             auto pipe = Pipe::listen(scope_.pipe(), scope_);
             try {
-                pipe.accept(deadline(500));
+                pipe.accept(deadline(200));
                 ULONG session = 0, pid = 0;
                 win(GetNamedPipeClientSessionId(pipe.get(), &session) &&
                     GetNamedPipeClientProcessId(pipe.get(), &pid), "pipe client identity");
@@ -141,7 +148,8 @@ private:
         refreshLease();
         if (op == "ping")
             return Json::object({{"status", active_ ? active_->record.at("status") : Json("Idle")},
-                {"busy", active_ != nullptr}, {"quarantined", quarantined()}, {"desktop", utf8(scope_.desktop)}});
+                {"busy", active_ != nullptr}, {"waiting", static_cast<int>(waiting_.size())},
+                {"quarantined", quarantined()}, {"desktop", utf8(scope_.desktop)}});
         if (op == "isolation") return journal_->isolationStatus();
         if (op == "release-isolation") return releaseIsolation(args);
         if (op == "test-drop-next-submit") {
@@ -152,7 +160,11 @@ private:
         if (op == "status") return lookup(textField(args, "id", 50))->record;
         if (op == "cancel") {
             auto run = lookup(textField(args, "id", 50));
-            if (run == active_ && !run->finalizing) {
+            const auto queued = std::find(waiting_.begin(), waiting_.end(), run);
+            if (queued != waiting_.end()) {
+                finishWaiting(*run, "Cancelled", "Cancelled", "request cancelled before dispatch");
+                waiting_.erase(queued);
+            } else if (run == active_ && !run->finalizing) {
                 SetEvent(run->cancellation.get());
                 run->record["status"] = "Cancelling";
                 persist(*run);
@@ -165,7 +177,7 @@ private:
             return Json::object();
         }
         if (op == "begin-pick") {
-            require(!active_ && lease_.empty(), "Busy", "desktop is reserved");
+            require(!active_ && waiting_.empty() && lease_.empty(), "Busy", "desktop is reserved");
             require(!quarantined(), "Quarantined", "desktop requires resource review");
             leaseTarget_ = textField(args, "target", 48);
             windows_.resolve(leaseTarget_);
@@ -185,6 +197,8 @@ private:
 
     std::shared_ptr<Run> lookup(const std::string& id) {
         if (active_ && active_->record.at("id") == Json(id)) return active_;
+        for (const auto& queued : waiting_)
+            if (queued->record.at("id") == Json(id)) return queued;
         if (const auto it = probes_.find(id); it != probes_.end()) return it->second;
         auto record = journal_->find(id);
         if (!record.null()) {
@@ -226,7 +240,7 @@ private:
             }
         }
         auto plan = compileWorkflow(args.at("project"), textField(args, "flow", 50), args.at("inputs"));
-        require(!active_ && lease_.empty(), "Busy", "desktop is reserved");
+        require(lease_.empty() && (formal || (!active_ && waiting_.empty())), "Busy", "desktop is reserved");
         require(!storageBlocked_ && !quarantined(), "Quarantined", "desktop requires resource review");
         auto target = workflowTarget(plan.at("targetSpec"));
         if (!formal) {
@@ -271,7 +285,8 @@ private:
             }
             validateTask(snapshot);
         }
-        require(!active_, "Busy", "desktop already has an execution or inspection");
+        if (formal) require(waiting_.size() < 16, "QueueFull", "desktop queue accepts at most 16 waiting tasks");
+        else require(!active_ && (waiting_.empty() || quarantined()), "Busy", "desktop already has work");
         require(!storageBlocked_ && (!quarantined() || !formal), "Quarantined", "desktop requires resource review");
         const auto targetId = textField(snapshot, "target", 48, workflowRequest != nullptr);
         if (!formal && snapshot.at("mode").string() == "pick") {
@@ -298,7 +313,7 @@ private:
         run->record = Json::object({{"v", 1}, {"id", id}, {"execution", utf8(uniqueName())},
             {"request", workflowRequest ? *workflowRequest : args},
             {"targetSnapshot", targetId.empty() ? Json{} : run->target.toJson()}, {"received", utc()},
-            {"status", "Queued"}, {"resource", "Occupied"},
+            {"status", "Queued"}, {"resource", formal ? "Available" : "Occupied"},
             {"business", "NotApplicable"}, {"actions", Json::array()}, {"intents", Json::array()},
             {"verification", Json::object({{"status", hasField(snapshot, "verify") ? "Pending" : "NotRequired"}})}});
         if (workflowRequest) {
@@ -308,22 +323,80 @@ private:
             if (snapshot.find("groups")) run->record["groupEvidence"] = Json::object();
         }
         persist(*run);
-        if (!formal) {
-            if (probes_.size() >= 100) probes_.clear();
-            probes_.emplace(id, run);
+        if (formal) {
+            run->admissionEnd = deadline(60000);
+            waiting_.push_back(run);
+            return run->record;
         }
+        if (probes_.size() >= 100) probes_.clear();
+        probes_.emplace(id, run);
+        launch(run);
+        return run->record;
+    }
+
+    void finishWaiting(Run& run, const char* state, const std::string& code, const std::string& reason) {
+        run.record["status"] = state;
+        run.record["resource"] = "Available";
+        run.record["business"] = "NotApplicable";
+        run.record["verification"] = Json::object({{"status", "NotRequired"}});
+        run.record["cleanupConfirmed"] = true;
+        run.record["inputReleased"] = true;
+        run.record["finished"] = utc();
+        run.record["code"] = code;
+        run.record["reason"] = reason;
+        try {
+            persist(run);
+            journal_->archive(run.record);
+        } catch (...) {
+            storageBlocked_ = true;
+            throw;
+        }
+    }
+
+    void schedule() {
+        if (storageBlocked_) return;
+        while (!waiting_.empty()) {
+            const auto run = waiting_.front();
+            if (GetTickCount64() >= run->admissionEnd) {
+                try { finishWaiting(*run, "TimedOut", "QueueTimeout", "task exceeded its waiting deadline"); }
+                catch (...) { return; }
+                waiting_.pop_front();
+                continue;
+            }
+            if (active_ || !lease_.empty() || quarantined()) return;
+            waiting_.pop_front();
+            try {
+                const auto& plan = planOf(*run);
+                const bool workflow = plan.find("targetSpec") != nullptr;
+                run->end = deadline(static_cast<DWORD>(intField(plan, "timeoutMs", 500,
+                    workflow ? maxWorkflowMs : 15000)));
+                const auto targetId = workflow ? workflowTarget(plan.at("targetSpec")) : plan.at("target").string();
+                if (!targetId.empty()) bindTarget(*run, targetId);
+                else {
+                    require(workflow && plan.at("waitWindowMs").number() > 0, "NoTarget", "target is unavailable at dispatch");
+                    run->target = Target{};
+                    run->targetProcess.reset();
+                }
+                if (workflow) run->record["workflowPlan"]["target"] = targetId;
+                run->record["targetSnapshot"] = targetId.empty() ? Json{} : run->target.toJson();
+                run->record["resource"] = "Occupied";
+                launch(run);
+            } catch (const std::exception& error) {
+                if (storageBlocked_) return;
+                try { finishWaiting(*run, "Failed", cause(error), error.what()); }
+                catch (...) { return; }
+            }
+        }
+    }
+
+    void launch(const std::shared_ptr<Run>& run) {
         if (execution_.joinable()) execution_.join();
         active_ = run;
         try { execution_ = std::thread([this, run] { supervise(*run); }); }
         catch (...) {
-            run->record["status"] = "Failed";
-            run->record["resource"] = "Available";
             active_.reset();
-            persist(*run);
-            if (run->formal) journal_->archive(run->record);
             throw;
         }
-        return run->record;
     }
 
     void authorize(Run& run, Pipe& pipe, const Json& args) {
@@ -669,6 +742,7 @@ private:
     std::mutex mutex_;
     std::map<std::string, std::shared_ptr<Run>> probes_;
     std::shared_ptr<Run> active_;
+    std::deque<std::shared_ptr<Run>> waiting_;
     std::thread execution_;
     std::string lease_;
     std::string leaseTarget_;

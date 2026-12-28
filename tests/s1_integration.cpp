@@ -829,6 +829,33 @@ void workflowLoops(Fixture& test) {
           "loop cancellation did not stop workflow");
 }
 
+void taskQueue(Fixture& test) {
+    const auto slow = test.plan(Json::array({step("GetValue", locator(mock::applied))}), {}, 12000);
+    test.submit("queue-head", slow, "block-before");
+    check(poll(3000, [&] { return test.status("queue-head").find("workerPid") != nullptr; }), "queue head did not start");
+    const auto a = workflowArgs("queue-a", mockProject(), 22);
+    const auto b = workflowArgs("queue-b", mockProject(), 33);
+    const auto first = test.rpc("submit-workflow", a);
+    const auto second = test.rpc("submit-workflow", b);
+    check(first.at("status") == Json("Queued") && second.at("status") == Json("Queued") &&
+          test.rpc("submit-workflow", a) == first, "waiting submission was not idempotent");
+    for (int i = 0; i < 14; ++i) test.submit("queue-fill-" + std::to_string(i), slow);
+    test.expectedError("QueueFull", [&] { test.submit("queue-rejected", slow); });
+    for (int i = 0; i < 14; ++i) {
+        const auto id = "queue-fill-" + std::to_string(i);
+        const auto cancelled = test.rpc("cancel", Json::object({{"id", id}}));
+        check(cancelled.at("status") == Json("Cancelled") && cancelled.at("intents").items().empty(),
+              "queued cancellation dispatched work");
+    }
+    test.rpc("cancel", Json::object({{"id", "queue-head"}}));
+    check(test.await("queue-head").at("status") == Json("Cancelled"), "active cancellation did not release queue");
+    const auto resultA = test.await("queue-a");
+    const auto resultB = test.await("queue-b");
+    check(resultA.at("status") == Json("Succeeded") && resultB.at("status") == Json("Succeeded") &&
+          resultA.at("outputs").at("previous") == Json("1") && resultB.at("outputs").at("previous") == Json("22"),
+          "FIFO queue dispatched in the wrong order");
+}
+
 void journalMigration(const std::wstring& root) {
     ensureDirectory(root);
     const auto legacy = root + L"\\tasks-42-Default";
@@ -1344,6 +1371,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"workflow-groups") workflowGroups(test);
         else if (name == L"workflow-branches") workflowBranches(test);
         else if (name == L"workflow-loops") workflowLoops(test);
+        else if (name == L"task-queue") taskQueue(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;
