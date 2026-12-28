@@ -35,6 +35,21 @@ struct Run {
     Handle cancellation{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
 };
 
+void transition(Run& run, const char* next) {
+    const auto current = run.record.at("status").string();
+    const std::string_view target(next);
+    const bool ending = terminal(target) && !terminal(current);
+    require(ending ||
+            ((current == "Queued" || current == "WaitingForWindow") && target == "Preparing") ||
+            (current == "Queued" && target == "WaitingForWindow") ||
+            ((current == "Queued" || current == "WaitingForWindow" || current == "Preparing" || current == "Running")
+             && target == "Cancelling") ||
+            (current == "Preparing" && target == "Running") ||
+            (current == "Running" && target == "Finalizing"),
+            "State", "invalid Agent task state transition");
+    run.record["status"] = next;
+}
+
 class Agent {
 public:
     explicit Agent(const wchar_t* testDirectory)
@@ -100,10 +115,22 @@ private:
     void persist(const Run& run) {
         if (!run.formal) return;
         try { journal_->persist(run.record); }
-        catch (...) { storageBlocked_ = true; throw; }
+        catch (...) {
+            storageBlocked_ = true;
+            throw Error("Storage", "task snapshot could not be written");
+        }
     }
 
     bool quarantined() const { return storageBlocked_ || journal_->quarantined(); }
+
+    Json durableTask(const std::string& id) {
+        require(validId(id), "InvalidField", "invalid task identifier");
+        try { return journal_->find(id); }
+        catch (...) {
+            storageBlocked_ = true;
+            throw Error("Storage", "persisted task could not be read or validated");
+        }
+    }
 
     Json releaseIsolation(const Json& args) {
         require(!active_ && lease_.empty() && !storageBlocked_, "Busy", "desktop is occupied or storage needs review");
@@ -165,9 +192,9 @@ private:
             if (queued != waiting_.end()) {
                 finishWaiting(*run, "Cancelled", "Cancelled", "request cancelled before dispatch");
                 waiting_.erase(queued);
-            } else if (run == active_ && !run->finalizing) {
+            } else if (run == active_ && !run->finalizing && run->record.at("status") != Json("Cancelling")) {
                 SetEvent(run->cancellation.get());
-                run->record["status"] = "Cancelling";
+                transition(*run, "Cancelling");
                 persist(*run);
             }
             return run->record;
@@ -198,10 +225,11 @@ private:
 
     std::shared_ptr<Run> lookup(const std::string& id) {
         if (active_ && active_->record.at("id") == Json(id)) return active_;
+        if (uncommitted_ && uncommitted_->record.at("id") == Json(id)) return uncommitted_;
         for (const auto& queued : waiting_)
             if (queued->record.at("id") == Json(id)) return queued;
         if (const auto it = probes_.find(id); it != probes_.end()) return it->second;
-        auto record = journal_->find(id);
+        auto record = durableTask(id);
         if (!record.null()) {
             auto archived = std::make_shared<Run>();
             archived->record = std::move(record);
@@ -217,7 +245,16 @@ private:
         if (active_ && active_->formal && (!allow || allow(active_->record))) live.items().push_back(taskSummary(active_->record));
         for (const auto& run : waiting_)
             if (!allow || allow(run->record)) live.items().push_back(taskSummary(run->record));
-        auto page = journal_->history(cursor, limit, allow);
+        Json page;
+        try { page = journal_->history(cursor, limit, allow); }
+        catch (const Error& error) {
+            if (error.code == "InvalidField") throw;
+            storageBlocked_ = true;
+            throw Error("Storage", "persisted history could not be read or validated");
+        } catch (...) {
+            storageBlocked_ = true;
+            throw Error("Storage", "persisted history could not be read");
+        }
         page["live"] = std::move(live);
         return page;
     }
@@ -246,7 +283,7 @@ private:
         if (formal) {
             const auto id = textField(args, "id", 50);
             require(validId(id), "InvalidField", "invalid request identifier");
-            auto previous = journal_->find(id);
+            auto previous = durableTask(id);
             if (!previous.null()) {
                 require(previous.at("request") == args, "Conflict", "request identifier reused with different content");
                 return previous;
@@ -291,7 +328,7 @@ private:
         const auto id = formal ? textField(args, "id", 50) : utf8(uniqueName());
         require(validId(id), "InvalidField", "invalid request identifier");
         if (formal && !workflowRequest) {
-            auto previous = journal_->find(id);
+            auto previous = durableTask(id);
             if (!previous.null()) {
                 require(previous.at("request") == args, "Conflict", "request identifier reused with different content");
                 return previous;
@@ -349,12 +386,12 @@ private:
         }
         if (probes_.size() >= 100) probes_.clear();
         probes_.emplace(id, run);
-        launch(run);
+        try { launch(run); } catch (...) { probes_.erase(id); throw; }
         return run->record;
     }
 
     void finishWaiting(Run& run, const char* state, const std::string& code, const std::string& reason) {
-        run.record["status"] = state;
+        transition(run, state);
         run.record["resource"] = "Available";
         run.record["business"] = "NotApplicable";
         run.record["verification"] = Json::object({{"status", "NotRequired"}});
@@ -545,7 +582,7 @@ private:
         {
             std::lock_guard guard(mutex_);
             require(WaitForSingleObject(run.cancellation.get(), 0) == WAIT_TIMEOUT, "Cancelled", "task was cancelled");
-            run.record["status"] = "Running";
+            transition(run, "Running");
             run.record["workerPid"] = static_cast<int64_t>(pid);
             persist(run);
         }
@@ -604,7 +641,7 @@ private:
                 }
                 require(WaitForSingleObject(run.cancellation.get(), 0) == WAIT_TIMEOUT, "Cancelled", "task was cancelled");
                 run.finalizing = true;
-                run.record["status"] = "Finalizing";
+                transition(run, "Finalizing");
                 return args;
             } else throw Error("Protocol", "unknown Worker event");
         }
@@ -624,7 +661,7 @@ private:
                     const auto& plan = planOf(run);
                     definition = plan.at("targetSpec");
                     waitUntil = (std::min)(run.end, deadline(static_cast<DWORD>(plan.at("waitWindowMs").number())));
-                    run.record["status"] = "WaitingForWindow";
+                    transition(run, "WaitingForWindow");
                     run.record["progress"] = Json::object({{"index", 0},
                         {"total", static_cast<int>(plan.at("steps").items().size())},
                         {"step", plan.at("steps").items().front().at("stepId")}});
@@ -650,7 +687,7 @@ private:
             {
                 std::lock_guard guard(mutex_);
                 require(WaitForSingleObject(run.cancellation.get(), 0) == WAIT_TIMEOUT, "Cancelled", "task was cancelled");
-                run.record["status"] = "Preparing";
+                transition(run, "Preparing");
                 run.record["job"] = utf8(L"Global\\AutomationStudio.Worker." + uniqueName());
                 if (run.formal) {
                     const auto& steps = planOf(run).at("steps").items();
@@ -728,9 +765,9 @@ private:
             run.record["resource"] = unsafe || quarantined() ? "Quarantined" : "Available";
             run.record["business"] = verification == "Passed" ? "Verified" : verification == "Failed" ? "Rejected" :
                 unknown || verification == "Unknown" ? "Unknown" : "NotApplicable";
-            run.record["status"] = cancelled ? "Cancelled" : timedOut ? "TimedOut" :
+            transition(run, cancelled ? "Cancelled" : timedOut ? "TimedOut" :
                 errorCode == "Disconnected" ? "Interrupted" :
-                completed && error.empty() && cleaned && !unknown ? "Succeeded" : "Failed";
+                completed && error.empty() && cleaned && !unknown ? "Succeeded" : "Failed");
             run.record["reason"] = !cleaned ? "Worker resource cleanup could not be confirmed" : error;
             run.record["code"] = !cleaned ? "CleanupFailed" : errorCode;
             run.record["cleanupConfirmed"] = cleaned;
@@ -745,6 +782,7 @@ private:
             run.record["resource"] = "Quarantined";
             run.record["code"] = "Storage";
             run.record["reason"] = problem.what();
+            uncommitted_ = active_;
         }
         run.targetProcess.reset();
         active_.reset();
@@ -762,6 +800,7 @@ private:
     std::mutex mutex_;
     std::map<std::string, std::shared_ptr<Run>> probes_;
     std::shared_ptr<Run> active_;
+    std::shared_ptr<Run> uncommitted_;
     std::deque<std::shared_ptr<Run>> waiting_;
     std::thread execution_;
     std::string lease_;

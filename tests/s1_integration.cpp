@@ -873,6 +873,37 @@ void taskQueue(Fixture& test) {
           "history record did not contain identifiers, versions and timing");
 }
 
+void taskStorageFailures(Fixture& test) {
+    const auto plan = test.plan(Json::array({step("GetValue", locator(mock::applied))}), {}, 12000);
+    test.submit("disk-active", plan, "block-before");
+    check(poll(3000, [&] { return test.status("disk-active").at("status") == Json("Running"); }),
+          "test did not reach its isolated disk write point");
+    test.rpc("submit-workflow", workflowArgs("disk-queued", mockProject(), 12));
+    const auto file = test.directory_ + L"\\" + encodedTaskName("disk-active");
+    win(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY) != FALSE, "deny writes to synthetic task snapshot");
+    struct ResetAttributes {
+        const std::wstring& file;
+        ~ResetAttributes() { SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL); }
+    } reset{file};
+    test.expectedError("Storage", [&] { test.rpc("cancel", Json::object({{"id", "disk-active"}})); });
+    check(poll(4500, [&] { return !test.rpc("ping").at("busy").boolean(); }), "failed write left a live Worker");
+    check(test.status("disk-active").at("code") == Json("Storage") &&
+          test.status("disk-active").at("status") == Json("Failed") &&
+          test.status("disk-queued").at("intents").items().empty(), "failed snapshot write left a live or dispatched task");
+    test.expectedError("Quarantined", [&] { test.submit("disk-further", plan); });
+    win(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL) != FALSE, "restore synthetic snapshot permissions");
+    test.stopAgent();
+    test.launchAgent();
+    const auto recovered = test.status("disk-active"), waiting = test.status("disk-queued");
+    check(recovered.at("status") == Json("Interrupted") && waiting.at("status") == Json("Interrupted") &&
+          waiting.at("business") == Json("NotApplicable") && waiting.at("intents").items().empty() &&
+          test.rpc("ping").at("quarantined").boolean(), "restart replayed a queued task or released isolation");
+    const auto history = test.directory_ + L"\\history\\" + encodedTaskName("bad-json");
+    writeAtomic(history, "{damaged fixture");
+    test.expectedError("Storage", [&] { test.status("bad-json"); });
+    check(text(GetDlgItem(test.mockWindow, mock::applied)) == mock::initialParameter, "disk failure altered the target");
+}
+
 void journalMigration(const std::wstring& root) {
     ensureDirectory(root);
     const auto legacy = root + L"\\tasks-42-Default";
@@ -1389,6 +1420,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"workflow-branches") workflowBranches(test);
         else if (name == L"workflow-loops") workflowLoops(test);
         else if (name == L"task-queue") taskQueue(test);
+        else if (name == L"task-storage") taskStorageFailures(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;
