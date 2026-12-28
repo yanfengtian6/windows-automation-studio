@@ -7,7 +7,7 @@ enum Id {
     refreshElement, more, details, resourceName, resourceList, ruleBox, removeResource, verifyRule,
     actionId, valueId, applyResource, verifyResource, expectedValue, run, logBox, header, footer, activateFirst,
     verifyProperty, compareMode, requireChange, allowSatisfied, recoveryText, history, isolation, releaseIsolation, retryOriginal,
-    project
+    project, taskBoard
 };
 inline constexpr int confirmPick = 1;
 inline constexpr int escapePick = 2;

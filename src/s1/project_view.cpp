@@ -11,7 +11,7 @@ namespace {
 using namespace project_controls;
 constexpr wchar_t const* actions[]{L"FindWindow", L"WaitWindow", L"ActivateWindow", L"FindElement", L"WaitElement",
     L"Invoke", L"Click", L"DoubleClick", L"SetValue", L"GetValue", L"ReadProperty", L"SendKeys",
-    L"Shortcut", L"Select", L"Toggle", L"WaitChange", L"Assert"};
+    L"Shortcut", L"Select", L"Toggle", L"WaitChange", L"Assert", L"If", L"Repeat", L"While", L"Group", L"SetLocal"};
 
 std::string contents(HWND window) {
     const int count = GetWindowTextLengthW(window);
@@ -169,7 +169,7 @@ void ProjectView::create() {
     button(upStep, L"上移"); button(downStep, L"下移");
     label(actionLabel, L"动作"); combo(action); label(elementLabel, L"元素"); combo(element);
     for (const auto value : actions) SendMessageW(control(action), CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(value));
-    label(stepOptionsLabel, L"步骤 ID、参数、等待、验证或输出定义"); edit(stepOptions);
+    label(stepOptionsLabel, L"步骤参数、验证、条件、循环或输出（JSON）"); edit(stepOptions);
     label(inputLabel, L"本次运行输入（JSON）"); edit(inputValues);
     button(checkStep, L"验证选中步骤"); button(runFlow, L"运行流程"); button(cancelFlow, L"取消任务");
     label(state, L""); update(status_);
@@ -403,7 +403,10 @@ void ProjectView::command(int id, int notification) {
             if (id == checkStep) {
                 const int step = static_cast<int>(SendMessageW(control(stepList), LB_GETCURSEL, 0, 0));
                 require(step >= 0, "InvalidProject", "select a step to verify");
-                args["step"] = step;
+                const auto& selected = document_.at("flows").items().at(flow_).at("steps").items().at(step);
+                const auto& kind = selected.at("action").string();
+                if (kind != "If" && kind != "Repeat" && kind != "While" && kind != "Group" && kind != "SetLocal")
+                    args["stepId"] = selected.at("id");
             }
             submit_(std::move(args), id == checkStep);
         }

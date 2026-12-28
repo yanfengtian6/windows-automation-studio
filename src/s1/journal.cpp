@@ -354,8 +354,7 @@ Json Journal::release(const Json& evidence) {
     require(activeDesktop(), "Desktop", "interactive desktop is unavailable");
     for (const auto& hold : isolation_.at("holds").items())
         require(processGone(hold), "StillOccupied", "old process or Job exit could not be confirmed");
-    for (int key : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2, VK_CONTROL,
-                    VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_PACKET})
+    for (int key = 1; key < 255; ++key)
         require(!(GetAsyncKeyState(key) & 0x8000), "InputHeld", "input is still active");
     auto reviewed = evidence;
     reviewed["at"] = utc();

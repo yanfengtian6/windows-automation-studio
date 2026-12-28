@@ -5,6 +5,7 @@
 #include "../src/s1/window.hpp"
 #include "../src/s1/workflow.hpp"
 #include "../src/s1/project_view.hpp"
+#include "../src/s1/task_view.hpp"
 #include "../src/s1/journal.hpp"
 #include "../src/s1/tcp.hpp"
 #include "../src/probes/mock_contract.hpp"
@@ -1334,6 +1335,61 @@ void workflowStudio(Fixture& test) {
     std::puts("Studio native project open, edit, reorder, save, export, import, single-step preflight and run verified");
 }
 
+void platformStudio(Fixture& test) {
+    namespace taskUi = s1::task_controls;
+    test.launchStudio();
+    const auto dpi = windowDpi(test.studio);
+    if (GetSystemMetrics(SM_CXSCREEN) != 1920 || GetSystemMetrics(SM_CYSCREEN) != 1080 || dpi != 144)
+        throw Skip("Studio requires the 1920x1080 interactive desktop at 150 percent");
+    auto source = mockProject();
+    source["v"] = 2;
+    auto fields = projectFlow(source).fields();
+    fields.erase("verify");
+    auto& flow = projectFlow(source);
+    flow = std::move(fields);
+    flow["outputs"] = Json::array();
+    flow["steps"] = Json::parse(R"([{"id":"repeat","action":"Repeat","count":3,
+        "steps":[{"id":"locate","action":"FindElement","element":"frequency"}]}])");
+    const auto project = test.directory_ + L"\\structured.json";
+    const auto modified = test.directory_ + L"\\modified.json";
+    writeAtomic(project, source.dump());
+    command(test.studio, ui::project);
+    const auto editor = waitWindow(*test.studioProcess, projectUi::viewClass);
+    projectFile(editor, projectUi::openProject, project);
+    const auto options = GetDlgItem(editor, projectUi::stepOptions);
+    check(poll(2500, [&] { return text(options).find(L"\"count\": 3") != std::wstring::npos; }), "structured step did not load");
+    auto edited = Json::parse(utf8(text(options)));
+    edited["count"] = 2;
+    set(options, wide(edited.dump()));
+    command(editor, projectUi::editStep);
+    command(editor, projectUi::checkStep);
+    check(poll(3000, [&] { return text(GetDlgItem(editor, projectUi::state)).find(L"通过") != std::wstring::npos; }),
+          "Studio did not validate the edited loop with Agent");
+    projectFile(editor, projectUi::saveAs, modified);
+    check(poll(2500, [&] { return GetFileAttributesW(modified.c_str()) != INVALID_FILE_ATTRIBUTES; }), "edited flow did not save");
+    const auto stored = Json::parse(fileRead(modified));
+    check(stored.at("flows").items().front().at("steps").items().front().at("count") == Json(2), "loop edit was lost");
+    send(editor, WM_CLOSE);
+
+    const auto slow = test.plan(Json::array({step("GetValue", locator(mock::applied))}), {}, 12000);
+    test.submit("studio-head", slow, "block-before");
+    check(poll(2200, [&] { return test.status("studio-head").at("status") == Json("Running"); }), "Studio queue head did not start");
+    test.submit("studio-waiting", slow);
+    command(test.studio, ui::taskBoard);
+    const auto board = waitWindow(*test.studioProcess, taskUi::className);
+    const auto list = GetDlgItem(board, taskUi::rows);
+    check(poll(2800, [&] { return send(list, LB_GETCOUNT) == 2; }), "Studio task board did not display live queue");
+    send(list, LB_SETCURSEL, 1);
+    command(board, taskUi::rows, LBN_SELCHANGE);
+    const auto detail = GetDlgItem(board, taskUi::details);
+    check(poll(2600, [&] { return text(detail).find(L"Queued") != std::wstring::npos; }), "Studio did not fetch selected task detail");
+    command(board, taskUi::cancel);
+    check(test.await("studio-waiting").at("status") == Json("Cancelled"), "Studio cancellation was not recorded by Agent");
+    test.rpc("cancel", Json::object({{"id", "studio-head"}}));
+    test.await("studio-head");
+    std::printf("Studio task board and structured editor at 1920x1080 DPI %u\n", dpi);
+}
+
 class NotepadDocument {
 public:
     NotepadDocument(Scope scope, std::wstring path, std::string marker)
@@ -1566,6 +1622,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"task-storage") taskStorageFailures(test);
         else if (name == L"cli-client") cliClient(test);
         else if (name == L"tcp-client") tcpClient(test);
+        else if (name == L"platform-studio") platformStudio(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;

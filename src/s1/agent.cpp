@@ -370,7 +370,8 @@ private:
     Json workflow(const Json& args, bool formal, DWORD caller) {
         for (const auto& field : args.fields())
             require(field.first == "project" || field.first == "flow" || field.first == "inputs" ||
-                    (formal ? field.first == "id" : field.first == "step"), "InvalidProject", "unexpected workflow request field");
+                    (formal ? field.first == "id" : field.first == "step" || field.first == "stepId"),
+                    "InvalidProject", "unexpected workflow request field");
         if (formal) {
             const auto id = textField(args, "id", 50);
             require(validId(id), "InvalidField", "invalid request identifier");
@@ -386,10 +387,18 @@ private:
         auto target = workflowTarget(plan.at("targetSpec"));
         if (!formal) {
             require(!target.empty(), "NoTarget", "project target is not open");
-            const auto index = static_cast<size_t>(intField(args, "step", 0, maxWorkflowSteps - 1));
-            require(index < plan.at("steps").items().size(), "InvalidProject", "step does not exist");
+            const auto& steps = plan.at("steps").items();
+            auto match = steps.end();
+            if (const auto id = args.find("stepId")) {
+                require(!args.find("step") && validId(id->string()), "InvalidProject", "invalid selected step identifier");
+                match = std::find_if(steps.begin(), steps.end(), [&](const Json& step) { return step.at("stepId") == *id; });
+            } else {
+                const auto index = static_cast<size_t>(intField(args, "step", 0, maxWorkflowSteps - 1));
+                if (index < steps.size()) match = steps.begin() + index;
+            }
+            require(match != steps.end(), "InvalidProject", "step does not exist");
             return start(Json::object({{"plan", Json::object({{"target", target}, {"mode", "workflow-check"},
-                {"step", plan.at("steps").items()[index]}})}}), false, caller);
+                {"step", *match}})}}), false, caller);
         }
         require(!target.empty() || plan.at("waitWindowMs").number() > 0, "NoTarget", "project target is not open");
         plan["target"] = target;

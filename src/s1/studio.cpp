@@ -2,6 +2,7 @@
 #include "schema.hpp"
 #include "studio_ids.hpp"
 #include "project_view.hpp"
+#include "task_view.hpp"
 #include "workflow.hpp"
 
 #include <commctrl.h>
@@ -241,7 +242,7 @@ public:
         background_.stop();
         if (font_) DeleteObject(font_);
     }
-    bool dialog(MSG& message) const { return projects_.dialog(message); }
+    bool dialog(MSG& message) const { return projects_.dialog(message) || tasks_.dialog(message); }
 
 private:
     HWND h(int id) const { return controls_.at(id); }
@@ -287,6 +288,7 @@ private:
         button(save, L"保存元素");
         button(stop, L"停止任务");
         button(project, L"项目与流程");
+        button(taskBoard, L"队列与历史");
         add(header, L"STATIC", L"Agent 正在连接", SS_LEFT);
         edit(windowSearch, L"按进程、PID、标题或类名筛选");
         add(enabledOnly, L"BUTTON", L"仅启用", BS_AUTOCHECKBOX | WS_TABSTOP);
@@ -393,7 +395,8 @@ private:
         const int bottom = height - 138, detailHeight = std::max(85, bottom - 265);
         for (int i = 0; i < 5; ++i) put(refresh + i, 12 + i * 106, 10, 98, 29);
         put(project, 542, 10, 103, 29);
-        put(header, 656, 14, w - 670, 24);
+        put(taskBoard, 650, 10, 103, 29);
+        put(header, 765, 14, w - 779, 24);
         put(windowSearch, 12, 48, left - 82, 25); put(enabledOnly, left - 62, 48, 73, 25);
         put(windows, 12, 80, left, 122);
         put(searchText, 12, 210, left - 129, 25); put(searchTree, left - 111, 210, 62, 25);
@@ -855,6 +858,7 @@ private:
                 const auto scope = scope_;
                 projects_.update(L"正在请求单步校验");
                 background_.post([scope, args] {
+                    if (!args.find("stepId")) return call(scope, request("validate-workflow", args));
                     const auto opened = call(scope, request("check-workflow", args));
                     const auto id = opened.at("id").string();
                     Json record;
@@ -1065,6 +1069,11 @@ private:
                 break;
             case run: submit(); break;
             case project: openProject(); break;
+            case taskBoard:
+                tasks_.open(window_, [this](Json envelope, TaskView::Reply done) {
+                    rpc(std::move(envelope), std::move(done));
+                });
+                break;
             case history:
                 rpc(request("status", Json::object({{"id", utf8(controlText(h(recoveryText)))}})),
                     [this](Json data, const std::string& error) {
@@ -1114,6 +1123,7 @@ private:
     ULONGLONG showUntil_ = 0, nextStatus_ = 0;
     Border outline_;
     ProjectView projects_;
+    TaskView tasks_;
     Background background_;
 };
 

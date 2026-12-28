@@ -22,7 +22,7 @@ add_library(AutomationS1Common STATIC
 add_library(AutomationLoopback STATIC src/s1/tcp.cpp)
 add_executable(AutomationAgent src/s1/agent.cpp src/s1/journal.cpp cmake/s0.rc)
 add_executable(AutomationWorker src/s1/worker.cpp src/s1/uia.cpp cmake/s0.rc)
-add_executable(AutomationStudio WIN32 src/s1/studio.cpp src/s1/project_view.cpp cmake/s0.rc)
+add_executable(AutomationStudio WIN32 src/s1/studio.cpp src/s1/project_view.cpp src/s1/task_view.cpp cmake/s0.rc)
 add_executable(AutomationCLI src/s1/cli.cpp cmake/s0.rc)
 add_executable(AutomationS1Tests tests/s1_integration.cpp src/s1/journal.cpp cmake/s0.rc)
 configure_file(examples/mock-project.json mock-project.json COPYONLY)
