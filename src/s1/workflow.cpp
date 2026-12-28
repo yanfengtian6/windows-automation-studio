@@ -130,7 +130,7 @@ void compileGroups(Json& plan, const Json& flow, const Json& elements, const Jso
 }
 
 Json compile(const Json& project, Json flow, const Json& supplied, bool templateOnly) {
-    fields(flow, {"id", "name", "inputs", "steps", "verify", "timeoutMs", "onError", "outputs", "groups", "locals"});
+    fields(flow, {"id", "name", "version", "inputs", "steps", "verify", "timeoutMs", "onError", "outputs", "groups", "locals"});
     const bool structured = project.at("v") == Json(2);
     if (structured) {
         require(!flow.find("groups"), "InvalidProject", "structured workflows declare verification at the action");
@@ -166,7 +166,8 @@ Json compile(const Json& project, Json flow, const Json& supplied, bool template
     const auto& steps = flow.at("steps").items();
     require(!steps.empty() && steps.size() <= (structured ? maxWorkflowSteps : 20), "InvalidProject", "invalid step count");
     auto plan = Json::object({{"targetSpec", project.at("target")}, {"target", ""}, {"timeoutMs", timeout},
-        {"steps", Json::array()}, {"inputs", inputs}, {"outputs", flow.at("outputs")}});
+        {"steps", Json::array()}, {"inputs", inputs}, {"outputs", flow.at("outputs")},
+        {"flowVersion", flow.find("version") ? Json(textField(flow, "version", 32)) : project.at("version")}});
     if (structured) plan["controlFlow"] = true;
     auto locals = Json::object();
     if (const auto localDefinitions = flow.find("locals")) {

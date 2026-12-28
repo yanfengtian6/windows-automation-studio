@@ -1,11 +1,13 @@
 #pragma once
 
 #include "local.hpp"
+#include <functional>
 
 namespace s1 {
 
 std::string utc();
 int64_t processCreation(HANDLE process);
+Json taskSummary(const Json& record);
 
 class Journal {
 public:
@@ -15,6 +17,7 @@ public:
     void persist(const Json& record);
     void archive(const Json& record);
     Json find(const std::string& id) const;
+    Json history(const std::string& cursor, int limit, const std::function<bool(const Json&)>& allow = {}) const;
     const Json& isolation() const { return isolation_; }
     Json isolationStatus() const;
     bool quarantined() const;

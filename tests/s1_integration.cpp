@@ -10,6 +10,7 @@
 #include <commctrl.h>
 #include <sddl.h>
 #include <deque>
+#include <set>
 
 namespace {
 
@@ -598,6 +599,18 @@ void historyRetention(Fixture& test) {
     test.launchAgent();
     check(test.status("post-cap").at("status") == Json("Succeeded") &&
           test.status("legacy-0").at("status") == Json("Succeeded"), "archive lost after restart");
+    std::set<std::string> ids;
+    std::string cursor;
+    int pages = 0;
+    do {
+        const auto page = test.rpc("history", Json::object({{"cursor", cursor}, {"limit", 13}}));
+        check(page.at("live").items().empty() && page.at("items").items().size() <= 13, "history page exceeds its limit");
+        for (const auto& item : page.at("items").items())
+            check(ids.insert(item.at("id").string()).second, "history page repeated an archived task");
+        cursor = page.at("next").string();
+        check(++pages < 25, "history cursor did not terminate");
+    } while (!cursor.empty());
+    check(ids.size() == 272 && ids.count("legacy-0") && ids.count("post-cap"), "paged history omitted archived tasks");
 }
 
 void isolationRecovery(Fixture& test) {
@@ -854,6 +867,10 @@ void taskQueue(Fixture& test) {
     check(resultA.at("status") == Json("Succeeded") && resultB.at("status") == Json("Succeeded") &&
           resultA.at("outputs").at("previous") == Json("1") && resultB.at("outputs").at("previous") == Json("22"),
           "FIFO queue dispatched in the wrong order");
+    check(resultA.at("taskId") == Json("queue-a") && resultA.at("requestId") == resultA.at("id") &&
+          resultA.at("executionId") == resultA.at("execution") && resultA.at("flowVersion") == Json("1.0") &&
+          !resultA.at("started").string().empty() && !resultA.at("finished").string().empty(),
+          "history record did not contain identifiers, versions and timing");
 }
 
 void journalMigration(const std::wstring& root) {

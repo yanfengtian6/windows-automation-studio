@@ -151,6 +151,7 @@ private:
                 {"busy", active_ != nullptr}, {"waiting", static_cast<int>(waiting_.size())},
                 {"quarantined", quarantined()}, {"desktop", utf8(scope_.desktop)}});
         if (op == "isolation") return journal_->isolationStatus();
+        if (op == "history") return history(args);
         if (op == "release-isolation") return releaseIsolation(args);
         if (op == "test-drop-next-submit") {
             require(testing_ && !active_ && !quarantined(), "AccessDenied", "test fault is unavailable");
@@ -207,6 +208,18 @@ private:
             return archived;
         }
         throw Error("NotFound", "unknown task or inspection");
+    }
+
+    Json history(const Json& args, const std::function<bool(const Json&)>& allow = {}) {
+        const auto limit = intField(args, "limit", 1, 20);
+        const auto cursor = textField(args, "cursor", 128, true);
+        auto live = Json::array();
+        if (active_ && active_->formal && (!allow || allow(active_->record))) live.items().push_back(taskSummary(active_->record));
+        for (const auto& run : waiting_)
+            if (!allow || allow(run->record)) live.items().push_back(taskSummary(run->record));
+        auto page = journal_->history(cursor, limit, allow);
+        page["live"] = std::move(live);
+        return page;
     }
 
     std::string workflowTarget(const Json& definition) {
@@ -310,7 +323,9 @@ private:
             require(run->fault == "block-before" || run->fault == "crash-after" || run->fault == "block-after"
                     || run->fault == "cleanup-failure", "InvalidField", "unknown fixture fault");
         }
-        run->record = Json::object({{"v", 1}, {"id", id}, {"execution", utf8(uniqueName())},
+        const auto executionId = utf8(uniqueName());
+        run->record = Json::object({{"v", 1}, {"id", id}, {"execution", executionId},
+            {"taskId", id}, {"requestId", id}, {"executionId", executionId},
             {"request", workflowRequest ? *workflowRequest : args},
             {"targetSnapshot", targetId.empty() ? Json{} : run->target.toJson()}, {"received", utc()},
             {"status", "Queued"}, {"resource", formal ? "Available" : "Occupied"},
@@ -319,6 +334,10 @@ private:
         if (workflowRequest) {
             run->context = initialWorkflowContext(snapshot);
             run->record["workflowPlan"] = snapshot;
+            run->record["projectVersion"] = workflowRequest->at("project").at("version");
+            run->record["projectSchemaVersion"] = workflowRequest->at("project").at("v");
+            run->record["flowVersion"] = snapshot.at("flowVersion");
+            run->record["flowId"] = workflowRequest->at("flow");
             run->record["outputs"] = Json::object();
             if (snapshot.find("groups")) run->record["groupEvidence"] = Json::object();
         }
@@ -380,6 +399,7 @@ private:
                 if (workflow) run->record["workflowPlan"]["target"] = targetId;
                 run->record["targetSnapshot"] = targetId.empty() ? Json{} : run->target.toJson();
                 run->record["resource"] = "Occupied";
+                run->record["started"] = utc();
                 launch(run);
             } catch (const std::exception& error) {
                 if (storageBlocked_) return;

@@ -233,6 +233,53 @@ Json Journal::find(const std::string& id) const {
     return record;
 }
 
+Json taskSummary(const Json& record) {
+    auto row = Json::object();
+    for (const auto* key : {"id", "taskId", "requestId", "executionId", "status", "business", "resource",
+                            "received", "started", "finished", "code", "projectVersion", "flowVersion", "flowId"}) {
+        if (const auto value = record.find(key)) row[key] = *value;
+    }
+    return row;
+}
+
+Json Journal::history(const std::string& cursor, int limit, const std::function<bool(const Json&)>& allow) const {
+    require(limit >= 1 && limit <= 20 && cursor.size() <= 128 &&
+            cursor.find_first_not_of("0123456789abcdef.jstkon-") == std::string::npos,
+            "InvalidField", "invalid history page");
+    std::map<std::string, std::wstring, std::greater<>> page;
+    const auto folder = directory_ + L"\\history\\";
+    WIN32_FIND_DATAW item{};
+    Search search{FindFirstFileW((folder + L"task-*.json").c_str(), &item)};
+    if (search.handle == INVALID_HANDLE_VALUE) {
+        win(GetLastError() == ERROR_FILE_NOT_FOUND, "enumerate archived tasks");
+    } else {
+        do {
+            require(!(item.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)),
+                    "Storage", "invalid history entry");
+            char tick[17]{};
+            const auto time = (static_cast<unsigned long long>(item.ftLastWriteTime.dwHighDateTime) << 32) |
+                               item.ftLastWriteTime.dwLowDateTime;
+            std::snprintf(tick, sizeof(tick), "%016llx", time);
+            const auto key = std::string(tick) + "." + utf8(item.cFileName);
+            if (!cursor.empty() && key >= cursor) continue;
+            page.emplace(key, folder + item.cFileName);
+            if (page.size() > static_cast<size_t>(limit + 1)) page.erase(std::prev(page.end()));
+        } while (FindNextFileW(search.handle, &item));
+        win(GetLastError() == ERROR_NO_MORE_FILES, "finish enumerating task history");
+    }
+    const bool more = page.size() > static_cast<size_t>(limit);
+    if (more) page.erase(std::prev(page.end()));
+    auto items = Json::array();
+    for (const auto& entry : page) {
+        const auto record = Json::parse(fileRead(entry.second));
+        version(record);
+        require(terminal(record.at("status").string()) &&
+                taskPath(record.at("id").string(), true) == entry.second, "Storage", "invalid archived task identity");
+        if (!allow || allow(record)) items.items().push_back(taskSummary(record));
+    }
+    return Json::object({{"items", std::move(items)}, {"next", more ? page.rbegin()->first : ""}});
+}
+
 void Journal::recover() {
     for (;;) {
         std::vector<std::wstring> batch;
