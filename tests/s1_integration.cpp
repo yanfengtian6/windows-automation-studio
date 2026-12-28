@@ -775,6 +775,60 @@ void workflowBranches(Fixture& test) {
           refused.at("intents").items().empty(), "type mismatch selected a branch");
 }
 
+void workflowLoops(Fixture& test) {
+    auto source = mockProject();
+    source["v"] = 2;
+    source["elements"]["delay"] = locator(mock::check);
+    auto fields = projectFlow(source).fields();
+    fields.erase("verify");
+    auto& flow = projectFlow(source);
+    flow = std::move(fields);
+    flow["locals"] = Json::parse(R"({"counter":{"type":"integer","initial":0}})");
+    flow["outputs"] = Json::array({"index"});
+    flow["steps"] = Json::parse(R"([
+       {"id":"fixed","action":"Repeat","count":3,"steps":[
+         {"id":"index","action":"SetLocal","name":"counter","value":{"index":true},"output":"index"},
+         {"id":"toggle","action":"Toggle","element":"delay",
+          "verify":{"element":"delay","property":"ToggleState","comparison":"Changed","waitMs":400}}
+       ]}])");
+    test.rpc("submit-workflow", workflowArgs("loop-fixed", source, 11));
+    const auto repeated = test.await("loop-fixed");
+    const auto& permits = repeated.at("intents").items();
+    check(repeated.at("status") == Json("Succeeded") && repeated.at("outputs").at("index") == Json(2) &&
+          permits.size() == 3 && permits[0].at("actionId") != permits[1].at("actionId") &&
+          permits[1].at("permit") != permits[2].at("permit"), "fixed loop did not use fresh permits");
+
+    flow["steps"] = Json::parse(R"([
+        {"id":"bounded","action":"While","max":2,
+         "test":{"op":"LessThan","left":{"local":"counter"},"right":99},
+         "steps":[{"id":"index","action":"SetLocal","name":"counter","value":{"index":true},"output":"index"}]}
+    ])");
+    test.rpc("submit-workflow", workflowArgs("loop-limit", source, 11));
+    const auto limited = test.await("loop-limit");
+    check(limited.at("code") == Json("LoopLimit") && limited.at("outputs").at("index") == Json(1) &&
+          limited.at("intents").items().empty(), "condition loop exceeded its limit");
+    flow["steps"].items().front()["test"]["right"] = 0;
+    test.rpc("submit-workflow", workflowArgs("loop-zero", source, 11));
+    check(test.await("loop-zero").at("outputs").fields().empty(), "false while condition executed its body");
+
+    source["elements"]["missing"] = locator(Json::object({{"name", "NeverCreated"}}));
+    flow["steps"] = Json::parse(R"([
+       {"id":"wait-loop","action":"Repeat","count":2,"steps":[
+          {"id":"wait","action":"WaitElement","element":"missing","waitMs":4000}]}
+    ])");
+    flow["outputs"] = Json::array();
+    test.rpc("submit-workflow", workflowArgs("loop-cancel", source, 11));
+    check(poll(2500, [&] {
+        const auto record = test.status("loop-cancel");
+        const auto progress = record.find("progress");
+        return progress && progress->find("loopIndex") && progress->at("loopIndex") == Json(0);
+    }), "loop did not reach its first iteration");
+    test.rpc("cancel", Json::object({{"id", "loop-cancel"}}));
+    const auto cancelled = test.await("loop-cancel");
+    check(cancelled.at("status") == Json("Cancelled") && cancelled.at("intents").items().empty(),
+          "loop cancellation did not stop workflow");
+}
+
 void journalMigration(const std::wstring& root) {
     ensureDirectory(root);
     const auto legacy = root + L"\\tasks-42-Default";
@@ -1289,6 +1343,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"workflow-studio") workflowStudio(test);
         else if (name == L"workflow-groups") workflowGroups(test);
         else if (name == L"workflow-branches") workflowBranches(test);
+        else if (name == L"workflow-loops") workflowLoops(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;

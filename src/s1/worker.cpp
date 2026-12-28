@@ -143,6 +143,7 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
     int index = 0;
     auto context = initialWorkflowContext(plan);
     Json groupBefore;
+    bool verifiedGroup = false;
     for (const auto& compiled : plan.at("steps").items()) {
         const auto started = GetTickCount64();
         if (workflow) channel.exchange("progress", Json::object({{"index", index}}));
@@ -178,7 +179,7 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
         do {
             ++attempts;
             try {
-                const auto step = workflow ? resolveWorkflowStep(compiled, context.at("observations")) : compiled;
+                const auto step = workflow ? resolveWorkflowStep(compiled, context) : compiled;
                 if (workflow && rule) uia.requireIndependent(*rule, step);
                 if (group) uia.requireIndependent(group->at("verify"), step);
                 if (logicStep(action)) result = readOnly(evaluateWorkflowStep(step, context));
@@ -198,13 +199,15 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
         if (workflow) {
             result = boundedResult(std::move(result));
             result["stepId"] = compiled.at("stepId");
+            if (const auto loop = compiled.find("loopIndex")) result["loopIndex"] = *loop;
+            if (const auto authored = compiled.find("authoredStep")) result["authoredStep"] = *authored;
             const auto windowWait = action == "WaitWindow" ? plan.find("windowWaitElapsedMs") : nullptr;
             result["durationMs"] = static_cast<int64_t>(GetTickCount64() - started) +
                 (windowWait ? windowWait->number() : 0);
             result["attempts"] = attempts;
             if (const auto key = compiled.find("output")) {
                 auto detail = result.at("detail");
-                if (const auto value = observationValue(detail)) {
+                if (observationValue(detail)) {
                     const auto saved = detail.find("sampleTick");
                     const auto tick = saved ? saved->number() : static_cast<int64_t>(GetTickCount64());
                     result["detail"]["sampleTick"] = tick;
@@ -226,6 +229,7 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
             require(proof.at("status") == Json("Passed"),
                     proof.at("status") == Json("Failed") ? "VerificationFailed" : "VerificationUnknown",
                     "critical action group did not verify");
+            verifiedGroup = true;
         }
         ++index;
     }
@@ -238,7 +242,7 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
             {"verification", std::move(result)}}));
     } else {
         channel.final(Json::object({{"ok", true}, {"verification",
-            Json::object({{"status", plan.find("groups") ? "Passed" : "NotRequired"}})}}));
+            Json::object({{"status", verifiedGroup ? "Passed" : "NotRequired"}})}}));
     }
 }
 

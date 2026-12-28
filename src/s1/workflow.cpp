@@ -26,7 +26,8 @@ std::string asText(const Json& value);
 bool matchesType(const Json& value, const std::string& type) {
     return (type == "string" && value.isString() && value.string().size() <= 1024 &&
             value.string().find('\0') == std::string::npos) ||
-           (type == "number" && value.isNumber()) || (type == "boolean" && value.isBool());
+           (type == "number" && value.isNumber()) || (type == "integer" && value.isInteger()) ||
+           (type == "boolean" && value.isBool());
 }
 
 Json bind(const Json& expr, const Json& inputs, const std::set<std::string>& outputs, bool allowOutput) {
@@ -129,7 +130,7 @@ void compileGroups(Json& plan, const Json& flow, const Json& elements, const Jso
 }
 
 Json compile(const Json& project, Json flow, const Json& supplied, bool templateOnly) {
-    fields(flow, {"id", "name", "inputs", "steps", "verify", "timeoutMs", "onError", "outputs", "groups"});
+    fields(flow, {"id", "name", "inputs", "steps", "verify", "timeoutMs", "onError", "outputs", "groups", "locals"});
     const bool structured = project.at("v") == Json(2);
     if (structured) {
         require(!flow.find("groups"), "InvalidProject", "structured workflows declare verification at the action");
@@ -153,7 +154,7 @@ Json compile(const Json& project, Json flow, const Json& supplied, bool template
         auto value = supplied.find(name);
         if (!value) value = defaultValue;
         if (!value && templateOnly)
-            inputs[name] = type == "string" ? Json("text") : type == "number" ? Json(0) : Json(false);
+            inputs[name] = type == "string" ? Json("text") : (type == "number" || type == "integer") ? Json(0) : Json(false);
         else {
             require(value && matchesType(*value, type), "InvalidProject", "missing input or incorrect input type");
             inputs[name] = *value;
@@ -167,13 +168,28 @@ Json compile(const Json& project, Json flow, const Json& supplied, bool template
     auto plan = Json::object({{"targetSpec", project.at("target")}, {"target", ""}, {"timeoutMs", timeout},
         {"steps", Json::array()}, {"inputs", inputs}, {"outputs", flow.at("outputs")}});
     if (structured) plan["controlFlow"] = true;
+    auto locals = Json::object();
+    if (const auto localDefinitions = flow.find("locals")) {
+        require(structured && localDefinitions->fields().size() <= 16, "InvalidProject", "invalid local variable definitions");
+        plan["locals"] = Json::object();
+        for (const auto& [name, definition] : localDefinitions->fields()) {
+            require(validId(name), "InvalidProject", "invalid local variable name");
+            fields(definition, {"type", "initial"});
+            const auto type = textField(definition, "type", 10);
+            const auto initial = bindOperand(definition.at("initial"), inputs, {}, Json::object());
+            require(matchesType(initial, type), "InvalidProject", "local initial value does not match its type");
+            locals[name] = type;
+            plan["locals"][name] = initial;
+        }
+    }
     std::set<std::string> stepIds, available;
+    std::map<std::string, std::string> outputOwners;
     auto sources = Json::object();
     int waitWindowMs = 0;
     bool sideEffect = false;
     for (const auto& item : steps) {
         fields(item, {"id", "action", "element", "value", "property", "waitMs", "retries", "output", "condition",
-                      "baseline", "test", "guards"});
+                      "baseline", "test", "guards", "loopIndex", "authoredStep", "name"});
         const auto action = textField(item, "action", 32);
         const auto id = identifier(item, "id");
         require(stepIds.insert(id).second, "InvalidProject", "duplicate step id");
@@ -185,8 +201,33 @@ Json compile(const Json& project, Json flow, const Json& supplied, bool template
         require(structured || (!item.find("test") && !item.find("guards") && !logicStep(action)),
                 "InvalidProject", "control flow requires project version 2");
         if (structured) step["guards"] = item.at("guards");
+        std::optional<int> loopIndex;
+        if (structured) {
+            step["authoredStep"] = item.at("authoredStep");
+            if (item.find("loopIndex")) {
+                loopIndex = intField(item, "loopIndex", 0, 8);
+                step["loopIndex"] = *loopIndex;
+            }
+        } else require(!item.find("loopIndex") && !item.find("authoredStep") && !item.find("name"),
+                       "InvalidProject", "loop metadata requires project version 2");
         if (logicStep(action)) {
-            step["test"] = bindLogic(item.at("test"), inputs, available, Json::object());
+            if (action == "SetLocal") {
+                fields(item, {"id", "action", "guards", "loopIndex", "authoredStep", "name", "value", "output"});
+                const auto name = identifier(item, "name");
+                step["name"] = name;
+                step["type"] = locals.at(name);
+                step["operand"] = bindOperand(item.at("value"), inputs, available, locals, loopIndex);
+                if (item.find("output")) {
+                    const auto output = identifier(item, "output");
+                    const auto owner = outputOwners.emplace(output, item.at("authoredStep").string());
+                    require(owner.second || owner.first->second == item.at("authoredStep").string(),
+                            "InvalidProject", "duplicate output");
+                    available.insert(output);
+                    step["output"] = output;
+                }
+            } else {
+                step["test"] = bindLogic(item.at("test"), inputs, available, locals, loopIndex);
+            }
             plan["steps"].items().push_back(std::move(step));
             continue;
         }
@@ -195,7 +236,9 @@ Json compile(const Json& project, Json flow, const Json& supplied, bool template
                 "InvalidProject", "step fields do not match the selected action");
         if (needsElement) step["rule"] = elements.at(identifier(item, "element"));
         if (input) {
-            const auto value = bind(item.at("value"), inputs, available, action != "Shortcut");
+            const auto& expr = item.at("value");
+            const auto value = structured && !scalar(expr) && (expr.find("local") || expr.find("index")) ?
+                bindOperand(expr, inputs, available, locals, loopIndex) : bind(expr, inputs, available, action != "Shortcut");
             if (action == "Shortcut") require(value == Json("Save"), "InvalidProject", "unsupported shortcut");
             step["value"] = scalar(value) ? Json(asText(value)) : value;
             if (action == "SendKeys" && step.at("value").isString())
@@ -235,7 +278,11 @@ Json compile(const Json& project, Json flow, const Json& supplied, bool template
         if (hasField(item, "output")) {
             require(read && !windowStep(action), "InvalidProject", "only observations produce outputs");
             const auto output = identifier(item, "output");
-            require(available.insert(output).second, "InvalidProject", "duplicate output");
+            const auto ownerId = structured ? item.at("authoredStep").string() : id;
+            const auto owner = outputOwners.emplace(output, ownerId);
+            require(owner.second || (structured && owner.first->second == ownerId),
+                    "InvalidProject", "duplicate output");
+            available.insert(output);
             step["output"] = output;
             if (assertion) sources[output] = sourceOf(step.at("condition"), step.at("condition").at("property"));
             else if (action == "GetValue" || action == "ReadProperty")
@@ -312,9 +359,10 @@ Json compileWorkflow(const Json& project, const std::string& flow, const Json& i
     throw Error("InvalidProject", "flow does not exist in the project");
 }
 
-Json resolveWorkflowStep(Json step, const Json& outputs) {
+Json resolveWorkflowStep(Json step, const Json& context) {
+    const auto& outputs = context.at("observations");
     if (const auto value = step.find("value"); value && !value->isString())
-        step["value"] = asText(outputs.at(value->at("output").string()).at("value"));
+        step["value"] = asText(workflowValue(*value, context));
     if (step.at("action") == Json("SendKeys"))
         require(!step.at("value").string().empty(), "InvalidProject", "SendKeys requires nonempty text");
     if (const auto condition = step.find("condition")) {

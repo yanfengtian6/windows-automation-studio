@@ -358,7 +358,8 @@ private:
         run.outstanding = true;
         const auto permit = utf8(uniqueName());
         run.record["intents"].items().push_back(Json::object({{"index", static_cast<int>(index)},
-            {"action", action}, {"permit", permit}, {"granted", utc()}}));
+            {"action", action}, {"permit", permit}, {"granted", utc()},
+            {"actionId", run.record.at("execution").string() + "/" + std::to_string(index)}}));
         persist(run);
         pipe.send(success(Json::object({{"permit", permit}})), run.end, run.cancellation.get());
     }
@@ -384,7 +385,7 @@ private:
         const auto& action = steps[index].at("action").string();
         if (plan.find("controlFlow") && !result.at("detail").null() && observationValue(result.at("detail")) &&
             logicStep(action))
-            require(result.at("detail") == evaluateWorkflowStep(step, run.context),
+            require(result.at("detail").at("value") == evaluateWorkflowStep(step, run.context).at("value"),
                     "Protocol", "Worker reported an unexpected branch decision");
         run.possibleEffect |= mutates(action) && status != "NotDispatched";
         run.actionUnknown |= status == "Unknown";
@@ -476,6 +477,8 @@ private:
                         && index < steps.size() && !run.outstanding, "Protocol", "unexpected workflow progress");
                 run.record["progress"] = Json::object({{"index", static_cast<int>(index)},
                     {"total", static_cast<int>(steps.size())}, {"step", steps[index].at("stepId")}});
+                if (const auto loop = steps[index].find("loopIndex")) run.record["progress"]["loopIndex"] = *loop;
+                if (const auto authored = steps[index].find("authoredStep")) run.record["progress"]["authoredStep"] = *authored;
                 persist(run);
                 pipe.send(success(), run.end, run.cancellation.get());
             } else if (op == "group-before" || op == "group-after") groupEvidence(run, pipe, args, op == "group-before");

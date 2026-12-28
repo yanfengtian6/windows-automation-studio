@@ -141,16 +141,29 @@ bool workflowEnabled(const Json& step, const Json& context) {
     return true;
 }
 
-bool logicStep(std::string_view action) { return action == "Branch"; }
+bool logicStep(std::string_view action) {
+    return action == "Branch" || action == "SetLocal" || action == "LoopLimit";
+}
 
 Json evaluateWorkflowStep(const Json& step, const Json& context) {
+    const auto& action = step.at("action").string();
+    if (action == "SetLocal") {
+        const auto value = workflowValue(step.at("operand"), context);
+        const auto& type = step.at("type").string();
+        require((type == "number" && value.isNumber()) || (type == "integer" && value.isInteger()) ||
+                (type == "string" && value.isString()) || (type == "boolean" && value.isBool()),
+                "ConditionUnknown", "local assignment has the wrong type");
+        return Json::object({{"status", "Available"}, {"value", value}});
+    }
     const auto decision = evaluateLogic(step.at("test"), context);
+    require(action != "LoopLimit" || !decision, "LoopLimit", "conditional loop reached its iteration limit");
     return Json::object({{"status", "Available"}, {"value", decision}});
 }
 
 void updateWorkflowContext(Json& context, const Json& step, int index, const Json& detail) {
     if (detail.null() || !observationValue(detail)) return;
     if (step.at("action") == Json("Branch")) context["branches"][std::to_string(index)] = detail.at("value");
+    if (step.at("action") == Json("SetLocal")) context["locals"][step.at("name").string()] = detail.at("value");
     if (const auto name = step.find("output")) {
         auto observation = Json::object({{"status", "Available"}, {"value", detail.at("value")}});
         if (const auto tick = detail.find("sampleTick")) observation["sampleTick"] = *tick;
