@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <fcntl.h>
 #include <io.h>
+#include <thread>
 
 
 namespace s1 {
@@ -103,25 +105,28 @@ int run(int argc, wchar_t** argv, std::string& id) {
             {"id", id}, {"project", tcp ? Json(utf8(argv[1])) : readJson(argv[1])},
             {"flow", utf8(argv[2])}, {"inputs", readJson(argv[3])}}));
         if (budget) {
-            const auto end = s0::deadline(static_cast<DWORD>(budget));
+            using Clock = std::chrono::steady_clock;
+            using Milliseconds = std::chrono::milliseconds;
+            const auto end = Clock::now() + Milliseconds(budget);
             while (!terminal(result.at("status").string())) {
-                if (GetTickCount64() >= end) {
+                const auto now = Clock::now();
+                if (now >= end) {
                     auto reply = failure("ClientWaitTimedOut", "client wait elapsed; query the original task ID");
                     reply["id"] = id;
                     reply["lastStatus"] = result.at("status");
                     output(reply);
                     return 4;
                 }
-                const auto now = GetTickCount64();
-                if (now >= end) continue;
-                Sleep(static_cast<DWORD>((std::min)(end - now, 45ULL)));
-                const auto afterSleep = GetTickCount64();
-                if (afterSleep >= end) continue;
+                std::this_thread::sleep_until((std::min)(end, now + Milliseconds(45)));
+                const auto remaining = std::chrono::duration_cast<Milliseconds>(end - Clock::now());
+                if (remaining.count() < 1) continue;
+                const auto requestBudget = (std::min)(remaining, Milliseconds(3200));
                 try {
                     result = invoke(scope, tcp, "status", "GetTaskResult", Json::object({{"id", id}}),
-                                    static_cast<DWORD>((std::min)(end - afterSleep, 3200ULL)));
+                                    static_cast<DWORD>(requestBudget.count()));
                 } catch (const Error& error) {
-                    if ((error.code != "TimedOut" && error.code != "AgentUnavailable") || GetTickCount64() < end) throw;
+                    if ((error.code != "TimedOut" && error.code != "AgentUnavailable") || requestBudget < remaining) throw;
+                    std::this_thread::sleep_until(end);
                 }
             }
             output(success(result));

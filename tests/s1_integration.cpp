@@ -983,9 +983,12 @@ void cliClient(Fixture& test) {
     const auto slow = test.plan(Json::array({step("GetValue", locator(mock::applied))}), {}, 12000);
     test.submit("cli-head", slow, "block-before");
     check(poll(3000, [&] { return test.status("cli-head").at("status") == Json("Running"); }), "head task did not start");
-    const auto timed = cli(test, L"submit " + files + L" cli-waiting --wait 1");
-    check(timed.first == 4 && timed.second.at("id") == Json("cli-waiting") &&
-          test.status("cli-waiting").at("status") == Json("Queued"), "client wait timeout cancelled its task");
+    for (const auto* timeout : {L"1", L"15"}) {
+        const auto timed = cli(test, L"submit " + files + L" cli-waiting --wait " + timeout);
+        check(timed.first == 4 && timed.second.at("code") == Json("ClientWaitTimedOut") &&
+              timed.second.at("id") == Json("cli-waiting") && test.status("cli-waiting").at("status") == Json("Queued"),
+              ("unexpected CLI wait response: " + timed.second.dump()).c_str());
+    }
     check(cli(test, L"cancel cli-head").first == 0, "CLI could not cancel active work");
     const auto result = test.await("cli-waiting");
     check(result.at("status") == Json("Succeeded") && result.at("outputs").at("actual") == Json("156.75"), "CLI task failed");
@@ -1062,6 +1065,9 @@ void tcpClient(Fixture& test) {
     const auto same = dispatch("SubmitTask", args("mock", "both", 55));
     check(local.get().first == 0 && same.at("status") == Json("Queued") && first.at("status") == Json("Queued"),
           "CLI and TCP did not share one queue");
+    const auto timed = cli(test, L"--tcp submit mock apply-frequency " + platform::quoted(input) + L" both --wait 1");
+    check(timed.first == 4 && timed.second.at("code") == Json("ClientWaitTimedOut") &&
+          timed.second.at("id") == Json("both"), "TCP CLI did not preserve its wait timeout and request ID");
     const auto batch = callLoopbackBatch(test.scope_, {request("Ping"), request("GetVersion"),
         request("QueryTask", Json::object({{"id", "both"}}))});
     check(batch.size() == 3 && batch[0].at("waiting") == Json(2) &&

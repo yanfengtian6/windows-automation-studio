@@ -266,12 +266,13 @@ int LoopbackServer::port() const { return state_->assignedPort; }
 
 std::vector<Json> callLoopbackBatch(const Scope& scope, const std::vector<Json>& messages, DWORD timeout) {
     require(!messages.empty() && messages.size() <= requestsPerConnection, "InvalidField", "invalid TCP batch size");
+    const auto end = deadline(timeout);
     const auto ticket = call(scope, request("tcp-ticket"), timeout);
     const auto key = textField(ticket, "secret", 64);
     const auto address = loopback(intField(ticket, "port", 1, 65535));
     Winsock runtime;
     Socket peer(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    const auto end = deadline(timeout);
+    require(GetTickCount64() < end, "TimedOut", "TCP ticket exhausted the request deadline");
     if (connect(peer.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
         checkSocket(WSAGetLastError() == WSAEWOULDBLOCK, "connect to Agent loopback");
         peer.requireReady(true, end);
