@@ -3,6 +3,7 @@
     # References and scope of this list are recorded in docs/ROADMAP.md.
     'comctl32.dll' = 'InitCommonControlsEx'
     'comdlg32.dll' = 'GetOpenFileNameW GetSaveFileNameW CommDlgExtendedError'
+    'bcrypt.dll' = 'BCryptOpenAlgorithmProvider BCryptCloseAlgorithmProvider BCryptGetProperty BCryptGenRandom BCryptCreateHash BCryptHashData BCryptFinishHash BCryptDestroyHash'
     'advapi32.dll' = 'ConvertSidToStringSidW ConvertStringSecurityDescriptorToSecurityDescriptorW EqualSid GetSidSubAuthority GetSidSubAuthorityCount GetTokenInformation OpenProcessToken ConvertStringSidToSidW DuplicateTokenEx GetLengthSid ImpersonateNamedPipeClient OpenThreadToken RevertToSelf SetThreadToken SetTokenInformation'
     'gdi32.dll' = 'CombineRgn CreateFontW CreateRectRgn CreateSolidBrush DeleteObject GetDeviceCaps'
     'ole32.dll' = 'CoCreateGuid CoCreateInstance CoInitializeEx CoUninitialize StringFromGUID2'
@@ -11,7 +12,7 @@
     'oleaut32.dll' = '#2 #4 #6 #7 #9 #16 #17 #19 #20 #25'
     'shell32.dll' = 'SHGetFolderPathW'
     # Winsock 1 BSD socket exports plus WSAGetLastError, WSASetLastError, WSAStartup, WSACleanup.
-    'ws2_32.dll' = '#1 #2 #3 #4 #6 #7 #8 #10 #13 #14 #16 #18 #19 #22 #23 #111 #112 #115 #116'
+    'ws2_32.dll' = '#1 #2 #3 #4 #6 #7 #8 #9 #10 #13 #14 #15 #16 #18 #19 #21 #22 #23 #111 #112 #115 #116'
     'kernel32.dll' = @'
 AcquireSRWLockExclusive AssignProcessToJobObject CancelIoEx CloseHandle CloseThreadpoolTimer
 CloseThreadpoolWait CompareStringW ConnectNamedPipe CreateEventExW CreateEventW CreateFileMappingW
@@ -45,6 +46,7 @@ CreateDirectoryW CreateMutexW DeleteFileW FindFirstFileW GetFileAttributesW GetF
 GetNamedPipeClientProcessId GetNamedPipeClientSessionId GetNamedPipeServerProcessId GetNamedPipeServerSessionId
 GetProcessTimes GetSystemTime MoveFileExW ProcessIdToSessionId QueryFullProcessImageNameW SetEvent WaitForMultipleObjects
 GetNamedPipeInfo GetSystemDirectoryW OpenJobObjectW ReleaseMutex CreateToolhelp32Snapshot Process32FirstW Process32NextW SetFileAttributesW
+InitOnceBeginInitialize InitOnceComplete CreateThreadpoolWork SubmitThreadpoolWork CloseThreadpoolWork
 '@
     'user32.dll' = @'
 AdjustWindowRectEx AllowSetForegroundWindow AppendMenuW CheckRadioButton ClientToScreen CloseDesktop

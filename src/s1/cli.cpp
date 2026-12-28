@@ -1,5 +1,6 @@
 #include "local.hpp"
 #include "schema.hpp"
+#include "tcp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -53,8 +54,8 @@ void output(const Json& response) {
 Json invoke(const Scope& scope, bool tcp, const char* local, const char* remote,
             Json args = Json::object(), DWORD timeout = 3200) {
     if (tcp) {
-        static_cast<void>(remote);
-        throw Error("Usage", "this build uses local IPC");
+        require(remote != nullptr, "Usage", "this command is only available through local IPC");
+        return callLoopback(scope, request(remote, std::move(args)), timeout);
     }
     return call(scope, request(local, std::move(args)), timeout);
 }

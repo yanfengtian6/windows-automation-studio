@@ -3,9 +3,11 @@
 #include "window.hpp"
 #include "journal.hpp"
 #include "flow_logic.hpp"
+#include "tcp.hpp"
 
 #include <algorithm>
 #include <deque>
+#include <set>
 #include <thread>
 
 namespace s1 {
@@ -52,7 +54,7 @@ void transition(Run& run, const char* next) {
 
 class Agent {
 public:
-    explicit Agent(const wchar_t* testDirectory)
+    explicit Agent(const wchar_t* testDirectory, int tcpPort, const wchar_t* catalogPath)
         : one_(CreateMutexW(nullptr, FALSE, scope_.mutex().c_str())) {
         const auto existing = GetLastError();
         win(one_ != nullptr, "create desktop ownership mutex");
@@ -68,9 +70,31 @@ public:
             journal_ = std::make_unique<Journal>(testDirectory);
         } else journal_ = std::move(stable);
         journal_->recover();
+        if (catalogPath) {
+            const auto catalog = Json::parse(fileRead(catalogPath));
+            version(catalog);
+            require(catalog.fields().size() == 2, "InvalidProject", "unexpected catalog fields");
+            catalog_ = catalog.at("projects");
+            require(!catalog_.fields().empty() && catalog_.fields().size() <= 16, "InvalidProject", "invalid registered project count");
+            for (const auto& [id, entry] : catalog_.fields()) {
+                require(validId(id) && entry.fields().size() == 2, "InvalidProject", "invalid registered project");
+                validateProject(entry.at("project"));
+                const auto& enabled = entry.at("flows").items();
+                std::set<std::string> approved;
+                for (const auto& name : enabled) {
+                    const auto& flows = entry.at("project").at("flows").items();
+                    require(approved.insert(name.string()).second &&
+                            std::any_of(flows.begin(), flows.end(), [&](const Json& flow) { return flow.at("id") == name; }),
+                            "InvalidProject", "catalog authorizes an invalid or duplicate workflow");
+                }
+                require(!enabled.empty(), "InvalidProject", "registered project needs an authorized workflow");
+            }
+            tcp_ = std::make_unique<LoopbackServer>(tcpPort, [this](const Json& message) { return network(message); });
+        }
     }
 
     ~Agent() {
+        if (tcp_) tcp_->stop();
         {
             std::lock_guard guard(mutex_);
             if (active_) SetEvent(active_->cancellation.get());
@@ -166,13 +190,69 @@ private:
         if (!lease_.empty() && GetTickCount64() >= leaseUntil_) lease_.clear();
     }
 
-    Json handle(const Json& message, DWORD caller) {
+    bool authorized(const Json& record) const {
+        const auto request = record.find("request");
+        if (!request || !request->find("project") || !request->find("flow")) return false;
+        for (const auto& [id, entry] : catalog_.fields()) {
+            const auto& allowed = entry.at("flows").items();
+            if (entry.at("project") == request->at("project") &&
+                std::find(allowed.begin(), allowed.end(), request->at("flow")) != allowed.end()) return true;
+        }
+        return false;
+    }
+
+    Json network(const Json& message) {
+        version(message);
+        require(message.fields().size() == 3, "Protocol", "unexpected TCP request fields");
+        const auto op = textField(message, "op", 24);
+        const auto& args = message.at("args");
+        if (op == "Ping" || op == "GetVersion") {
+            require(args.fields().empty(), "Protocol", "unexpected TCP arguments");
+            return handle(request(op == "Ping" ? "ping" : "version"), 0, true);
+        }
+        if (op == "ListTasks") {
+            require(args.fields().size() == 2, "Protocol", "unexpected TCP history arguments");
+            return handle(request("history", args), 0, true);
+        }
+        if (op == "SubmitTask") {
+            require(args.fields().size() == 4, "Protocol", "unexpected TCP submit arguments");
+            const auto name = textField(args, "project", 50);
+            const auto flow = textField(args, "flow", 50);
+            const auto entry = catalog_.find(name);
+            require(entry && std::find(entry->at("flows").items().begin(), entry->at("flows").items().end(), Json(flow))
+                             != entry->at("flows").items().end(), "AccessDenied", "project or workflow has no TCP authorization");
+            return taskSummary(handle(request("submit-workflow", Json::object({
+                {"id", args.at("id")}, {"project", entry->at("project")}, {"flow", flow},
+                {"inputs", args.at("inputs")}})), 0, true));
+        }
+        if (op == "QueryTask" || op == "CancelTask" || op == "GetTaskResult") {
+            require(args.fields().size() == 1, "Protocol", "unexpected TCP task arguments");
+            const auto record = handle(request(op == "CancelTask" ? "cancel" : "status", args), 0, true);
+            auto result = taskSummary(record);
+            if (const auto progress = record.find("progress")) result["progress"] = *progress;
+            if (op == "GetTaskResult") {
+                for (const auto* key : {"verification", "outputs", "reason", "cleanupConfirmed", "inputReleased"})
+                    if (const auto value = record.find(key)) result[key] = *value;
+                if (const auto groups = record.find("groupEvidence"))
+                    for (const auto& [name, group] : groups->fields())
+                        if (const auto proof = group.find("proof")) result["groupStatus"][name] = proof->at("status");
+            }
+            return result;
+        }
+        throw Error("Unsupported", "TCP operation is not allowed");
+    }
+
+    Json handle(const Json& message, DWORD caller, bool remote = false) {
         require(message.fields().size() == 3, "Protocol", "unexpected request envelope fields");
         const auto op = textField(message, "op", 32);
         const auto& args = message.at("args");
         if (op == "windows") return windows_.list();
         std::lock_guard guard(mutex_);
         refreshLease();
+        if (op == "tcp-ticket") {
+            require(!remote && caller && tcp_ && args.fields().empty(), "AccessDenied", "loopback entrance is disabled");
+            return tcp_->ticket();
+        }
         if (op == "version") return Json::object({{"version", "0.3.0"}, {"protocol", 1}, {"projectSchema", 2}});
         if (op == "validate-workflow") {
             require(args.fields().size() == 3, "InvalidProject", "unexpected validation fields");
@@ -183,18 +263,22 @@ private:
         if (op == "ping")
             return Json::object({{"status", active_ ? active_->record.at("status") : Json("Idle")},
                 {"busy", active_ != nullptr}, {"waiting", static_cast<int>(waiting_.size())},
-                {"quarantined", quarantined()}, {"desktop", utf8(scope_.desktop)}});
+                {"quarantined", quarantined()}, {"desktop", utf8(scope_.desktop)}, {"tcp", tcp_ != nullptr}});
         if (op == "isolation") return journal_->isolationStatus();
-        if (op == "history") return history(args);
+        if (op == "history") {
+            if (remote) return history(args, [this](const Json& record) { return authorized(record); });
+            return history(args);
+        }
         if (op == "release-isolation") return releaseIsolation(args);
         if (op == "test-drop-next-submit") {
             require(testing_ && !active_ && !quarantined(), "AccessDenied", "test fault is unavailable");
             dropSubmitReply_ = true;
             return Json::object();
         }
-        if (op == "status") return lookup(textField(args, "id", 50))->record;
-        if (op == "cancel") {
+        if (op == "status" || op == "cancel") {
             auto run = lookup(textField(args, "id", 50));
+            require(!remote || authorized(run->record), "AccessDenied", "task has no TCP authorization");
+            if (op == "status") return run->record;
             const auto queued = std::find(waiting_.begin(), waiting_.end(), run);
             if (queued != waiting_.end()) {
                 finishWaiting(*run, "Cancelled", "Cancelled", "request cancelled before dispatch");
@@ -810,6 +894,8 @@ private:
     std::shared_ptr<Run> uncommitted_;
     std::deque<std::shared_ptr<Run>> waiting_;
     std::thread execution_;
+    Json catalog_ = Json::object();
+    std::unique_ptr<LoopbackServer> tcp_;
     std::string lease_;
     std::string leaseTarget_;
     DWORD leaseOwner_ = 0;
@@ -821,9 +907,23 @@ private:
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        s1::require(argc == 1 || (argc == 3 && std::wstring_view(argv[1]) == L"--test-state"),
-                    "InvalidArgument", "usage: AutomationAgent [--test-state isolated-directory]");
-        s1::Agent agent(argc == 3 ? argv[2] : nullptr);
+        const wchar_t* testDirectory = nullptr;
+        const wchar_t* catalog = nullptr;
+        int port = -1;
+        for (int i = 1; i < argc; i += 2) {
+            s1::require(i + 1 < argc, "InvalidArgument", "Agent option requires a value");
+            const std::wstring_view option(argv[i]);
+            if (option == L"--test-state" && !testDirectory) testDirectory = argv[i + 1];
+            else if (option == L"--catalog" && !catalog) catalog = argv[i + 1];
+            else if (option == L"--tcp-port" && port < 0) {
+                wchar_t* end = nullptr;
+                const auto value = std::wcstol(argv[i + 1], &end, 10);
+                s1::require(end != argv[i + 1] && !*end && value >= 0 && value <= 65535, "InvalidArgument", "invalid TCP port");
+                port = static_cast<int>(value);
+            } else throw s1::Error("InvalidArgument", "unknown or duplicate Agent option");
+        }
+        s1::require((catalog != nullptr) == (port >= 0), "InvalidArgument", "TCP requires a port and a local project catalog");
+        s1::Agent agent(testDirectory, port, catalog);
         agent.serve();
         return 0;
     } catch (const std::exception& error) {

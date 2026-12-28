@@ -1,3 +1,4 @@
+#include <winsock2.h>
 #include "../src/s1/local.hpp"
 #include "../src/s1/schema.hpp"
 #include "../src/s1/studio_ids.hpp"
@@ -5,12 +6,14 @@
 #include "../src/s1/workflow.hpp"
 #include "../src/s1/project_view.hpp"
 #include "../src/s1/journal.hpp"
+#include "../src/s1/tcp.hpp"
 #include "../src/probes/mock_contract.hpp"
 
 #include <commctrl.h>
 #include <sddl.h>
 #include <deque>
 #include <set>
+#include <future>
 
 namespace {
 
@@ -122,9 +125,13 @@ Json verify(int id, const char* value, int wait = 1000) {
 
 class Fixture {
 public:
-    explicit Fixture(std::wstring directory) : directory_(std::move(directory)) {
+    explicit Fixture(std::wstring directory, Json catalog = Json{}) : directory_(std::move(directory)) {
         ensureDirectory(directory_);
         elements_ = directory_ + L"\\elements.json";
+        if (!catalog.null()) {
+            catalog_ = directory_ + L"\\tcp-catalog.json";
+            writeAtomic(catalog_, catalog.dump());
+        }
         try {
             call(scope_, request("ping"), 180);
             throw Skip("another Agent is running on the current desktop");
@@ -190,8 +197,10 @@ public:
         return false;
     }
     void launchAgent() {
+        const auto args = L"--test-state " + platform::quoted(directory_) +
+            (catalog_.empty() ? L"" : L" --tcp-port 0 --catalog " + platform::quoted(catalog_));
         agent = std::make_unique<platform::ManagedProcess>(platform::sibling(L"AutomationAgent.exe"),
-            L"--test-state " + platform::quoted(directory_));
+            args);
         check(poll(4500, [&] {
             try { rpc("ping"); return true; } catch (const Error& error) {
                 if (error.code != "AgentUnavailable") throw;
@@ -247,7 +256,7 @@ public:
         win(TerminateProcess(process.process(), 77) != FALSE, "terminate owned test process");
         check(WaitForSingleObject(process.process(), 3000) == WAIT_OBJECT_0 && process.clean(), "test process did not exit");
     }
-    std::wstring directory_, elements_;
+    std::wstring directory_, elements_, catalog_;
     Scope scope_;
     std::string target;
     std::unique_ptr<platform::ManagedProcess> agent, mockProcess, studioProcess;
@@ -928,6 +937,7 @@ std::pair<DWORD, Json> cli(Fixture& test, const std::wstring& command) {
 }
 
 void cliClient(Fixture& test) {
+    test.expectedError("AccessDenied", [&] { test.rpc("tcp-ticket"); });
     const auto project = test.directory_ + L"\\project.json";
     const auto input = test.directory_ + L"\\inputs.json";
     writeAtomic(project, mockProject().dump());
@@ -949,6 +959,90 @@ void cliClient(Fixture& test) {
     check(queried.first == 0 && queried.second.at("data") == result &&
           cli(test, L"history").second.at("data").at("items").items().size() >= 2 &&
           cli(test, L"isolation").second.at("data").at("holds").items().empty(), "CLI did not report authoritative state");
+}
+
+void rejectUnauthenticated(int port, uint32_t frameSize, const std::string& payload) {
+    WSADATA info{};
+    check(WSAStartup(MAKEWORD(2, 2), &info) == 0, "test Winsock startup");
+    struct SocketOwner {
+        SOCKET handle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ~SocketOwner() { if (handle != INVALID_SOCKET) closesocket(handle); WSACleanup(); }
+    } client;
+    check(client.handle != INVALID_SOCKET, "open unauthorized test connection");
+    DWORD timeout = 1500;
+    check(setsockopt(client.handle, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) == 0,
+          "set test receive deadline");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(static_cast<u_short>(port));
+    check(connect(client.handle, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0, "connect on test loopback");
+    const auto header = htonl(frameSize);
+    check(::send(client.handle, reinterpret_cast<const char*>(&header), sizeof(header), 0) == sizeof(header) &&
+          (payload.empty() || ::send(client.handle, payload.data(), static_cast<int>(payload.size()), 0) ==
+                              static_cast<int>(payload.size())), "send unauthorized request");
+    auto read = [&](char* bytes, int length) {
+        while (length) {
+            const auto received = recv(client.handle, bytes, length, 0);
+            check(received > 0, "Agent did not return authentication refusal");
+            length -= received;
+            bytes += received;
+        }
+    };
+    uint32_t size = 0;
+    read(reinterpret_cast<char*>(&size), sizeof(size));
+    size = ntohl(size);
+    check(size > 0 && size < 300, "unauthorized connection was not refused");
+    std::string response(size, '\0');
+    read(response.data(), static_cast<int>(response.size()));
+    check(Json::parse(response).at("error") == Json("AccessDeniedOrDisconnected"), "unauthenticated connection obtained service");
+}
+
+void tcpClient(Fixture& test) {
+    const auto dispatch = [&](const char* name, const Json& args = Json::object()) {
+        return callLoopback(test.scope_, request(name, args));
+    };
+    const auto head = test.plan(Json::array({step("GetValue", locator(mock::applied))}), {}, 15000);
+    test.submit("tcp-head", head, "block-before");
+    check(poll(3000, [&] { return test.status("tcp-head").at("status") == Json("Running"); }), "TCP test head did not start");
+    const auto args = [](const char* project, const char* id, int value) {
+        return Json::object({{"project", project}, {"flow", "apply-frequency"}, {"inputs", Json::object({{"frequency", value}})}, {"id", id}});
+    };
+    test.expectedError("AccessDenied", [&] { dispatch("SubmitTask", args("unregistered", "bad-project", 77)); });
+    test.expectedError("AccessDenied", [&] { dispatch("GetTaskResult", Json::object({{"id", "tcp-head"}})); });
+    test.expectedError("Unsupported", [&] { dispatch("ReleaseIsolation"); });
+    const auto ticket = test.rpc("tcp-ticket");
+    const auto spoof = request("SubmitTask", args("mock", "spoof", 77)).dump();
+    rejectUnauthenticated(static_cast<int>(ticket.at("port").number()), static_cast<uint32_t>(spoof.size()), spoof);
+    rejectUnauthenticated(static_cast<int>(ticket.at("port").number()), 65537, "");
+    test.expectedError("NotFound", [&] { test.status("spoof"); });
+
+    const auto first = dispatch("SubmitTask", args("mock", "tcp-first", 42));
+    const auto project = test.directory_ + L"\\mock-submit.json";
+    const auto input = test.directory_ + L"\\mock-inputs.json";
+    writeAtomic(project, mockProject().dump());
+    writeAtomic(input, R"({"frequency":55})");
+    auto local = std::async(std::launch::async, [&] {
+        return cli(test, L"submit " + platform::quoted(project) + L" apply-frequency " + platform::quoted(input) + L" both");
+    });
+    const auto same = dispatch("SubmitTask", args("mock", "both", 55));
+    check(local.get().first == 0 && same.at("status") == Json("Queued") && first.at("status") == Json("Queued"),
+          "CLI and TCP did not share one queue");
+    const auto batch = callLoopbackBatch(test.scope_, {request("Ping"), request("GetVersion"),
+        request("QueryTask", Json::object({{"id", "both"}}))});
+    check(batch.size() == 3 && batch[0].at("waiting") == Json(2) &&
+          batch[1].at("version") == Json("0.3.0") && batch[2].at("status") == Json("Queued"),
+          "framed TCP stream failed or duplicate submission consumed a queue slot");
+    test.rpc("cancel", Json::object({{"id", "tcp-head"}}));
+    const auto result = test.await("both");
+    check(result.at("outputs").at("actual") == Json("55") && result.at("outputs").at("previous") == Json("42"),
+          "deduplicated local and TCP tasks did not execute FIFO");
+    check(cli(test, L"--tcp query tcp-first").second.at("data").at("status") == Json("Succeeded") &&
+          dispatch("GetTaskResult", Json::object({{"id", "both"}})).at("outputs").at("actual") == Json("55"),
+          "new TCP connection could not query the prior task");
+    const auto page = dispatch("ListTasks", Json::object({{"limit", 10}, {"cursor", ""}}));
+    check(page.at("items").items().size() == 2 && page.at("live").items().empty(),
+          "TCP history exposed an unregistered task");
 }
 
 void journalMigration(const std::wstring& root) {
@@ -1447,7 +1541,9 @@ int wmain(int argc, wchar_t** argv) {
             std::puts("PASS");
             return 0;
         }
-        Fixture test(argv[2]);
+        const auto catalog = name == L"tcp-client" ? Json::object({{"v", 1}, {"projects", Json::object({
+            {"mock", Json::object({{"project", mockProject()}, {"flows", Json::array({"apply-frequency"})}})}})}}) : Json{};
+        Fixture test(argv[2], catalog);
         if (name == L"studio-chain") studioChain(test);
         else if (name == L"actions") actions(test);
         else if (name == L"refusal") refusal(test);
@@ -1469,6 +1565,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"task-queue") taskQueue(test);
         else if (name == L"task-storage") taskStorageFailures(test);
         else if (name == L"cli-client") cliClient(test);
+        else if (name == L"tcp-client") tcpClient(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;
