@@ -62,8 +62,9 @@ S0 探针的监督进程将整棵测试进程树绑定到 Kill-on-close Job，�
 
 - S3-01 整改提交 `1764bb0d61ac074ba74e82411e21cb1b93b75bbd` 的 S0 回归为 110 PASS、0 FAIL、6 NOT_RUN，S1～S2 联合门禁为 91 PASS、0 FAIL、4 NOT_RUN。此提交作为 S3 独立分支的基线。
 - 核对条件分支、有限循环、FIFO、跨客户端去重、权限拒绝、持久化故障与恢复，以及追加的 Studio 队列界面。原生界面验收使用 1920×1080、150% 缩放。
-- x86、x64 的 Debug 与 Release 均进入本地门禁。全量回归包括模拟目标、记事本与 Windows 7 静态导入审查。实际系统重启使用两阶段取证，Windows 版本兼容性及未运行项目在实际报告分别记录。
-- v0.3.0 为本地开发候选，包含两套 Release 程序、合成项目、测试报告与 SHA-256 产物清单。[S3 操作方式](../README.md#s3-平台候选版本)
+- 用户确认 v0.3.0 候选通过 S3 人工验收。对应代码提交为 `421a0b5ebd3c2e10b55d2f25ce9b6ad7b28c0cd0`。本地候选目录为 `out/releases/v0.3.0/421a0b5ebd3c/`，包含 x86、x64 Release 程序、合成项目、两份测试报告与 SHA-256 清单。[模拟软件使用手册](USER-GUIDE.md)
+- 候选报告来自上述干净提交。Windows 11 本地门禁覆盖 x86、x64 的 Debug 和 Release、模拟目标、记事本和 Windows 7 静态导入检查。S0 回归为 110 PASS、0 FAIL、6 NOT_RUN，S1～S3 联合门禁为 127 PASS、0 FAIL、6 NOT_RUN。
+- Windows 7 SP1 和 Windows 10 实机、多显示器、工业软件、整机重启和局域网加密传输仍为 NOT_RUN。Agent 进程异常退出后的恢复已验证。整机重启单独取证，Windows 系统兼容性按对应实机结果确认。
 
 ## 实施约束
 
@@ -81,6 +82,6 @@ S0 探针的监督进程将整棵测试进程树绑定到 Kill-on-close Job，�
 - [ ] S0-C Windows 7 SP1、Windows 10 实机验证
 - [x] S1 与 S1.1 本地自动化验收，已合入 main
 - [ ] S2 真实场景人工验收
-- [ ] S3 V1 平台化
+- [x] S3 V1 平台化，本地门禁及人工验收通过
 
 S0 产物和运行方式见 [README](../README.md#s0-技术验证)。S0 静态结论覆盖当前探针，正式产品的工具链和第三方依赖仍需独立审查。
