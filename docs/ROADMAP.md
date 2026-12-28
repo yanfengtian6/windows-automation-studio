@@ -58,6 +58,13 @@ S0 探针的监督进程将整棵测试进程树绑定到 Kill-on-close Job，�
 - Windows 7 静态检查覆盖新增的系统导入和四种构建。项目文件对话框从 Windows 自带 Comdlg32 直接导入，相关 API 的最低客户端均早于 Windows 7。[打开对话框](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-getopenfilenamew)、[保存对话框](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-getsavefilenamew)、[对话框错误](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-commdlgextendederror)。
 - 工业软件需按实际应用独立验收。候选版本操作和报告路径见 [README](../README.md#s2-项目与顺序流程)。
 
+## S3 验收
+
+- S3-01 整改提交 `1764bb0d61ac074ba74e82411e21cb1b93b75bbd` 的 S0 回归为 110 PASS、0 FAIL、6 NOT_RUN，S1～S2 联合门禁为 91 PASS、0 FAIL、4 NOT_RUN。此提交作为 S3 独立分支的基线。
+- 核对条件分支、有限循环、FIFO、跨客户端去重、权限拒绝、持久化故障与恢复，以及追加的 Studio 队列界面。原生界面验收使用 1920×1080、150% 缩放。
+- x86、x64 的 Debug 与 Release 均进入本地门禁。全量回归包括模拟目标、记事本与 Windows 7 静态导入审查。实际系统重启使用两阶段取证，Windows 版本兼容性及未运行项目在实际报告分别记录。
+- v0.3.0 为本地开发候选，包含两套 Release 程序、合成项目、测试报告与 SHA-256 产物清单。[S3 操作方式](../README.md#s3-平台候选版本)
+
 ## 实施约束
 
 - 通过 S0-A、S0-B 后可开始 S1。设备或环境缺失的场景逐项记录 NOT_RUN 和原因，S0-C 延后不阻塞初期开发。系统兼容性结论以对应真实环境的运行结果为准。P1/P2 系统矩阵按总体架构逐步覆盖。

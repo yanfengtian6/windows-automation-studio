@@ -207,7 +207,7 @@ AI 作为辅助能力，不替代确定性执行引擎及安全权限管理。
 
 ## 11. 当前项目状态
 
-当前开发候选版本为 v0.2.0。S1.1 已完成本地门禁并合入 main。S2 在独立开发分支等待人工验收。
+当前开发候选版本为 v0.3.0。S1.1 已合入 main。S3 基于 S2 可靠性整改提交开发，S2 和 S3 的人工验收按阶段记录。
 
 当前优先目标：
 
@@ -289,6 +289,25 @@ Studio 在发送前写入请求 ID 和完整请求。重开后自动查询同一
 项目文件采用 UTF-8 JSON。项目保存目标可执行文件名、窗口类、可选标题片段、元素定位规则及流程。流程通过元素名引用定位规则，通过 `{"input":"frequency"}` 或 `{"output":"previous"}` 引用输入和先前读值。需要把数字用于文本比较时可显式附加 `"as":"text"`。WaitChange 可以用先前步骤输出作为基线。已提交任务使用受理时的配置快照。
 
 真实应用回归使用当前 Windows 自带的记事本和专用临时文件。它从 UIA 控件发现稳定定位规则，在两次进程实例中复用同一项目，保存后直接读取 UTF-8 文件确认实际结果。该用例生成的专用项目和两轮结果保存在 S2 报告目录的 `x64-Release-workflow-notepad`。工业软件、Windows 7 SP1 和 Windows 10 实机、多显示器仍待验证。
+
+### S3 平台候选版本
+
+在已解锁的 Windows 11 桌面运行 `.\scripts\run-s3-tests.ps1`。它依次执行 S0 和 S1～S3 回归并检查 x86、x64 的 Debug 和 Release 导入。报告分别写入 `out/reports` 和 `out/s3-reports`。使用 `scripts/package-s3.ps1` 的 `-S0Report` 与 `-S3Report` 参数传入同一干净提交的报告，生成 `out/releases/v0.3.0/<提交前 12 位>/`。
+
+版本 2 项目支持 If、Repeat、While、Group 及 SetLocal。条件支持显式字符串、数值与布尔比较，以及 All、Any、Not 组合。整数与浮点数按数值比较，字符串和数字使用各自类型。条件缺少值或类型不匹配时停止。固定循环及有界条件循环最多八次，流程配置最多四层嵌套，展开后最多 32 步。While 达到上限且条件仍为真时以 LoopLimit 结束。版本 1 的顺序项目继续使用原格式。
+
+Agent 的队列最多保留 16 个等待任务。同一桌面执行一个任务。任务详情和历史由 Agent 提供。发生持久化异常时停止新派发，随后通过历史和隔离记录核实原请求。重启恢复将未开始的任务标记中断并保留原 ID。
+
+#### 人工验收
+
+1. 启动同一架构目录的 `AutomationMockTarget.exe` 和 `AutomationStudio.exe`。在「项目与流程」打开 [platform-project.json](examples/platform-project.json)。
+2. 使用 `{"frequency":1575.42,"applyChanges":false}` 运行，确认只读取实际值。再把 `applyChanges` 改为 `true`，确认生效值和流程输出一致。选中 Repeat 步骤可修改次数并单步验证配置。选中普通控件步骤可预检实时定位。
+3. 打开「队列与历史」查看 Agent 状态、业务证据和逐步记录。可取消选中的排队或活动任务。隔离记录通过现有复核入口查看，解除前需要明确确认设备及外部业务安全。
+4. 在可执行文件目录运行 `.\AutomationCLI.exe help`，查看 version、status、validate、submit、query、cancel、history、isolation 的 JSON 接口。提交使用稳定 ID；`--wait` 达到客户端上限时，可用原 ID 查询任务。
+
+TCP 启用时使用 `AutomationAgent.exe --tcp-port 0 --catalog <本地目录文件>`。目录文件的 `v` 为 1，`projects` 中每个条目包含完整 `project` 与允许的 `flows` 名单。CLI 用 `--tcp` 选择回环入口，并以目录中的项目 ID 提交。协议细节见 [S3 回环 TCP 协议](docs/TCP-PROTOCOL.md)。
+
+整机重启用例独立取证。先执行 `scripts/check-s3-windows-restart.ps1 -Prepare` 并保存输出的目录。完成 Windows 重启并登录后，以 `-Verify -StateDirectory` 传入该目录。通过后可把 `restart-report.json` 作为 `run-s3-tests.ps1 -RestartEvidence` 的输入。脚本分别记录实际 Windows 启动时间和 Agent 恢复结果。
 
 ## 12. 安全与隐私
 

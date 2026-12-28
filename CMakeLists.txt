@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.27)
-project(WindowsAutomationStudio VERSION 0.2.0 LANGUAGES CXX RC)
+project(WindowsAutomationStudio VERSION 0.3.0 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     message(FATAL_ERROR "Windows Automation Studio requires Windows and Microsoft Visual C++")
@@ -26,6 +26,7 @@ add_executable(AutomationStudio WIN32 src/s1/studio.cpp src/s1/project_view.cpp 
 add_executable(AutomationCLI src/s1/cli.cpp cmake/s0.rc)
 add_executable(AutomationS1Tests tests/s1_integration.cpp src/s1/journal.cpp cmake/s0.rc)
 configure_file(examples/mock-project.json mock-project.json COPYONLY)
+configure_file(examples/platform-project.json platform-project.json COPYONLY)
 
 foreach(target IN ITEMS AutomationMockTarget AutomationS0Probe AutomationAgent AutomationWorker AutomationStudio AutomationCLI AutomationS1Common AutomationLoopback AutomationS1Tests)
     target_include_directories(${target} PRIVATE src/probes cmake)

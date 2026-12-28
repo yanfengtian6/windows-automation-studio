@@ -914,6 +914,39 @@ void taskStorageFailures(Fixture& test) {
     check(text(GetDlgItem(test.mockWindow, mock::applied)) == mock::initialParameter, "disk failure altered the target");
 }
 
+void prepareWindowsRestart(Fixture& test) {
+    const auto uncertain = test.plan(Json::array({step("SetValue", locator(mock::edit), "83")}), verify(mock::applied, "83"), 12000);
+    test.submit("boot-unknown", uncertain, "block-after");
+    Json original;
+    check(poll(3500, [&] {
+        original = test.status("boot-unknown");
+        return original.at("intents").items().size() == 1 && original.at("actions").items().empty();
+    }), "restart fixture did not persist an unconfirmed permission");
+    const auto queued = test.rpc("submit-workflow", workflowArgs("boot-queued", mockProject(), 85));
+    check(queued.at("status") == Json("Queued"), "restart fixture did not persist a queued task");
+    writeAtomic(test.directory_ + L"\\restart-expected.json",
+                Json::object({{"uncertain", original}, {"queued", queued}}).dump());
+    test.terminate(*test.agent);
+    test.agent.reset();
+}
+
+void verifyWindowsRestart(Fixture& test) {
+    const auto expected = Json::parse(fileRead(test.directory_ + L"\\restart-expected.json"));
+    const auto old = test.status("boot-unknown"), queued = test.status("boot-queued");
+    check(old.at("status") == Json("Interrupted") && old.at("resource") == Json("Quarantined") &&
+          old.at("business") == Json("Unknown") && old.at("execution") == expected.at("uncertain").at("execution") &&
+          old.at("intents") == expected.at("uncertain").at("intents") &&
+          queued.at("status") == Json("Interrupted") && queued.at("business") == Json("NotApplicable") &&
+          queued.at("execution") == expected.at("queued").at("execution") && queued.at("intents").items().empty(),
+          "restart recovery replayed a task or lost evidence");
+    check(test.rpc("submit", expected.at("uncertain").at("request")) == old &&
+          test.rpc("submit-workflow", expected.at("queued").at("request")) == queued &&
+          test.rpc("isolation").at("holds").items().front().at("workerState") == Json("Exited") &&
+          !test.rpc("ping").at("busy").boolean(), "restart did not preserve deduplication and isolation");
+    writeAtomic(test.directory_ + L"\\restart-actual.json",
+                Json::object({{"uncertain", old}, {"queued", queued}}).dump());
+}
+
 std::pair<DWORD, Json> cli(Fixture& test, const std::wstring& command) {
     const auto path = test.directory_ + L"\\cli-" + uniqueName() + L".json";
     const auto opened = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1390,6 +1423,23 @@ void platformStudio(Fixture& test) {
     std::printf("Studio task board and structured editor at 1920x1080 DPI %u\n", dpi);
 }
 
+void platformExample(Fixture& test) {
+    const auto project = Json::parse(fileRead(platform::sibling(L"..\\platform-project.json")));
+    const auto run = [&](const char* id, bool write) {
+        test.rpc("submit-workflow", Json::object({{"id", id}, {"project", project},
+            {"flow", "conditional-frequency"}, {"inputs", Json::object({{"applyChanges", write}})}}));
+        return test.await(id);
+    };
+    const auto read = run("example-read", false);
+    check(read.at("status") == Json("Succeeded") && read.at("business") == Json("NotApplicable") &&
+          read.at("outputs").at("actual") == Json("1") && read.at("intents").items().empty(),
+          "S3 sample read-only branch altered the mock");
+    const auto written = run("example-write", true);
+    check(written.at("status") == Json("Succeeded") && written.at("outputs").at("actual") == Json("1575.42") &&
+          written.at("business") == Json("Verified") && written.at("intents").items().size() == 2,
+          "S3 sample did not apply and verify the real mock value");
+}
+
 class NotepadDocument {
 public:
     NotepadDocument(Scope scope, std::wstring path, std::string marker)
@@ -1623,6 +1673,9 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"cli-client") cliClient(test);
         else if (name == L"tcp-client") tcpClient(test);
         else if (name == L"platform-studio") platformStudio(test);
+        else if (name == L"platform-example") platformExample(test);
+        else if (name == L"restart-prepare") prepareWindowsRestart(test);
+        else if (name == L"restart-verify") verifyWindowsRestart(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;

@@ -1,0 +1,41 @@
+{
+  "v": 2,
+  "name": "Synthetic conditional frequency workflow",
+  "version": "1.0",
+  "target": {"image": "AutomationMockTarget.exe", "class": "AutomationMockTarget.S0"},
+  "elements": {
+    "frequency": {"v": 1, "candidates": [[{"id": "100", "type": 50004}]]},
+    "apply": {"v": 1, "candidates": [[{"id": "101", "type": 50000}]]},
+    "effective": {"v": 1, "candidates": [[{"id": "109", "type": 50004}]]}
+  },
+  "flows": [{
+    "id": "conditional-frequency",
+    "name": "Optionally apply and read effective frequency",
+    "version": "1.0",
+    "timeoutMs": 12000,
+    "onError": "Stop",
+    "inputs": {
+      "frequency": {"type": "number", "default": 1575.42},
+      "applyChanges": {"type": "boolean", "default": true}
+    },
+    "outputs": ["actual"],
+    "steps": [
+      {"id": "target", "action": "WaitWindow", "waitMs": 4000},
+      {"id": "apply-if-enabled", "action": "If", "test": {"op": "All", "conditions": [
+        {"op": "Equal", "left": {"input": "applyChanges"}, "right": true},
+        {"op": "Range", "left": {"input": "frequency"}, "right": [0, 10000]}
+      ]}, "then": [
+        {"id": "apply-and-verify", "action": "Group",
+          "verify": {"element": "effective", "property": "Value", "mode": "Change",
+            "expected": {"input": "frequency", "as": "text"}, "waitMs": 2500},
+          "steps": [
+            {"id": "set-value", "action": "SetValue", "element": "frequency", "value": {"input": "frequency"}},
+            {"id": "apply-value", "action": "Click", "element": "apply"}
+          ]}
+      ]},
+      {"id": "read-twice", "action": "Repeat", "count": 2, "steps": [
+        {"id": "read-applied", "action": "GetValue", "element": "effective", "output": "actual"}
+      ]}
+    ]
+  }]
+}

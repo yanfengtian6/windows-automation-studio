@@ -3,20 +3,28 @@ param(
     [ValidateSet('x86','x64')][string[]]$Architecture = @('x86','x64'),
     [ValidateSet('Debug','Release')][string[]]$Configuration = @('Debug','Release'),
     [ValidateRange(1,2)][int]$Jobs = 2,
-    [switch]$Workflow
+    [switch]$Workflow,
+    [switch]$Platform,
+    [string]$RestartEvidence
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's0-common.ps1')
 . (Join-Path $PSScriptRoot 's0-import-check.ps1')
 $stamp = '{0:yyyyMMdd-HHmmss-fff}-{1}' -f [DateTime]::UtcNow, $PID
-$stage = if ($Workflow) { 's2' } else { 's1' }
+if ($Platform) { $Workflow = $true }
+$stage = if ($Platform) { 's3' } elseif ($Workflow) { 's2' } else { 's1' }
 $reportDir = Join-Path $S0Root "out\$stage-reports\$stamp"
 $null = New-Item -ItemType Directory -Path $reportDir
 $results = New-Object 'System.Collections.Generic.List[object]'
 $cases = @('studio-chain', 'actions', 'refusal', 'lifecycle', 'worker-crash', 'agent-restart', 'cleanup-isolation',
     'verification-policy', 'reconnect-submission', 'history-retention', 'isolation-recovery', 'ipc-boundary')
 $images = @('AutomationStudio', 'AutomationAgent', 'AutomationWorker', 'AutomationS1Tests')
+if ($Platform) {
+    $cases += @('workflow-branches', 'workflow-loops', 'task-queue', 'task-storage',
+        'cli-client', 'tcp-client', 'platform-studio', 'platform-example')
+    $images += 'AutomationCLI'
+}
 $fixtureNames = @($images + 'AutomationMockTarget' + 'AutomationS0Probe' + 'notepad')
 $existing = @(Get-Process -Name $fixtureNames -ErrorAction SilentlyContinue | ForEach-Object Id)
 if ($Workflow) { $cases += @('workflow-chain', 'workflow-failures', 'workflow-studio', 'workflow-groups', 'journal-migration') }
@@ -140,12 +148,31 @@ if ($Workflow) {
     }
     Add-Check 'industrial-application' $null $null 'NOT_RUN' 'No authorized industrial application or business fixture supplied.' $null $false
 }
+$head = & git -C $S0Root rev-parse HEAD
+if ($Platform) {
+    if ($RestartEvidence) {
+        try {
+            $restart = Get-Content -LiteralPath $RestartEvidence -Raw | ConvertFrom-Json
+            $restartProgram = Join-Path $S0Root 'out\x64\Release\AutomationS1Tests.exe'
+            if ($restart.name -ne 'windows-restart' -or $restart.gitHead -ne $head -or
+                $restart.status -ne 'PASS' -or $restart.priorBoot -eq $restart.currentBoot -or
+                $restart.binaryHash -ne (Get-FileHash -LiteralPath $restartProgram -Algorithm SHA256).Hash) {
+                throw 'Invalid Windows reboot evidence for this commit and test image.'
+            }
+            Add-Check 'windows-restart' 'x64' 'Release' 'PASS' $restart.detail $RestartEvidence
+        } catch {
+            Add-Check 'windows-restart' 'x64' 'Release' 'FAIL' $_.Exception.Message $RestartEvidence
+        }
+    } else {
+        Add-Check 'windows-restart' 'x64' 'Release' 'NOT_RUN' 'Separate physical restart evidence was not supplied.' $null $false
+    }
+    Add-Check 'lan-encrypted-transport' $null $null 'NOT_RUN' 'Only authenticated IPv4 loopback is enabled.' $null $false
+}
 $counts = [ordered]@{}
 foreach ($status in @('PASS', 'FAIL', 'NOT_RUN')) {
     $counts[$status] = @($results | Where-Object Status -eq $status).Count
 }
 $acceptance = Get-RequiredAcceptance $results
-$head = & git -C $S0Root rev-parse HEAD
 $dirty = [bool](& git -C $S0Root status --porcelain)
 [ordered]@{
     schemaVersion = 1; gitHead = $head; sourceHasChanges = $dirty; environment = $environment
