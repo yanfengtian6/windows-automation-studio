@@ -987,9 +987,11 @@ private:
                         log(L"隔离未解除，读取结果不可用  " + wide(error));
                         return;
                     }
-                    const auto confirm = L"已回读 " + shown(result.at("value")) + L"。确认该状态符合现场安全要求？";
+                    const auto confirm = L"已回读 " + shown(result.at("value")) +
+                        L"。请按现场规程确认设备及外部业务已安全，确认后解除隔离。";
                     if (MessageBoxW(window_, confirm.c_str(), L"确认回读证据", MB_YESNO | MB_DEFBUTTON2) != IDYES) return;
                     review["probe"] = result.at("probe");
+                    review["targetConfirmed"] = true;
                     releaseReview(std::move(review));
                 });
         } else if (answer == IDNO) {

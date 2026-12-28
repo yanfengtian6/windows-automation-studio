@@ -186,6 +186,15 @@ bool sameUserAtAllowedIntegrity(HANDLE process, bool exact) {
     } catch (...) { return false; }
 }
 
+bool sameUser(HANDLE process) {
+    const auto own = token(GetCurrentProcess());
+    const auto other = token(process);
+    const auto ownUser = tokenInfo(own.get(), TokenUser);
+    const auto otherUser = tokenInfo(other.get(), TokenUser);
+    return EqualSid(reinterpret_cast<const TOKEN_USER*>(ownUser.data())->User.Sid,
+                    reinterpret_cast<const TOKEN_USER*>(otherUser.data())->User.Sid) != FALSE;
+}
+
 void checkPipeClient(HANDLE pipe) {
     const auto own = token(GetCurrentProcess());
     require(ImpersonateNamedPipeClient(pipe) != FALSE, "AccessDenied", "cannot identify the connecting pipe token");

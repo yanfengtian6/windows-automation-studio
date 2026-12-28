@@ -61,13 +61,14 @@ Json condition(const Json& value, const Json& elements, const Json& inputs,
     }
     for (const auto* key : {"property", "comparison", "mode", "waitMs"})
         if (const auto part = value.find(key)) result[key] = *part;
+    if (!result.find("comparison")) result["comparison"] = "Equal";
     if (!result.find("waitMs")) result["waitMs"] = 700;
     if (const auto expected = value.find("expected"))
         result["expected"] = scalar(*expected) || !value.find("comparison") || value.at("comparison") != Json("Range")
             ? bind(*expected, inputs, outputs, allowOutput) : *expected;
     auto check = result;
     if (const auto expected = result.find("expected");
-        expected && !scalar(*expected) && result.find("comparison") && result.at("comparison") != Json("Range"))
+        expected && !scalar(*expected) && result.at("comparison") != Json("Range"))
         check["expected"] = "unresolved";
     validateVerificationRule(check);
     return result;
@@ -78,8 +79,55 @@ Json sourceOf(const Json& item, const Json& property) {
         Json::object({{"rule", item.at("rule")}, {"property", property}});
 }
 
+void compileGroups(Json& plan, const Json& flow, const Json& elements, const Json& inputs) {
+    const auto& steps = plan.at("steps").items();
+    const auto groups = flow.find("groups");
+    std::set<std::string> names;
+    auto compiled = Json::array();
+    size_t next = 0;
+    for (const auto& group : groups ? groups->items() : Json::Array{}) {
+        fields(group, {"id", "first", "last", "verify"});
+        const auto id = identifier(group, "id");
+        const auto first = identifier(group, "first"), last = identifier(group, "last");
+        const auto byId = [](const std::string& name) {
+            return [name](const Json& step) { return step.at("stepId") == Json(name); };
+        };
+        const auto begin = std::find_if(steps.begin() + next, steps.end(), byId(first));
+        const auto end = std::find_if(begin, steps.end(), byId(last));
+        require(end != steps.end() && names.insert(id).second, "InvalidProject", "invalid or overlapping action group");
+        next = static_cast<size_t>(end - steps.begin()) + 1;
+        const auto verify = condition(group.at("verify"), elements, inputs, {}, false);
+        require(mutates(end->at("action").string()), "InvalidProject", "action group must end at a business action");
+        for (auto step = begin; step != end; ++step) {
+            const auto action = step->at("action").string();
+            require(!mutates(action) || action == "SetValue" || action == "SendKeys",
+                    "VerificationRequired", "an independent business action needs its own verification");
+        }
+        const bool change = end->at("action") != Json("SetValue") || begin != end || changeVerification(verify);
+        compiled.items().push_back(Json::object({{"id", id}, {"first", static_cast<int>(begin - steps.begin())},
+            {"last", static_cast<int>(end - steps.begin())}, {"verify", verify}, {"change", change}}));
+    }
+    size_t ungrouped = 0, edits = 0;
+    for (size_t index = 0; index < steps.size(); ++index) {
+        const auto& action = steps[index].at("action").string();
+        if (!mutates(action)) continue;
+        if (groups) {
+            require(std::any_of(compiled.items().begin(), compiled.items().end(), [&](const Json& group) {
+                return static_cast<int>(index) >= group.at("first").number() && static_cast<int>(index) <= group.at("last").number();
+            }), "VerificationRequired", "every business action must belong to a verified group");
+        } else if (action == "SetValue" || action == "SendKeys") {
+            require(!ungrouped, "VerificationRequired", "edits after an independent commit need a new action group");
+            ++edits;
+        }
+        else ++ungrouped;
+    }
+    if (!groups) require(ungrouped <= 1 && (ungrouped == 1 || edits <= 1),
+                         "VerificationRequired", "independent business actions require separate action groups");
+    if (!compiled.items().empty()) plan["groups"] = std::move(compiled);
+}
+
 Json compile(const Json& project, const Json& flow, const Json& supplied, bool templateOnly) {
-    fields(flow, {"id", "name", "inputs", "steps", "verify", "timeoutMs", "onError", "outputs"});
+    fields(flow, {"id", "name", "inputs", "steps", "verify", "timeoutMs", "onError", "outputs", "groups"});
     identifier(flow, "id");
     textField(flow, "name", 128);
     const int timeout = intField(flow, "timeoutMs", 500, maxWorkflowMs);
@@ -186,8 +234,9 @@ Json compile(const Json& project, const Json& flow, const Json& supplied, bool t
     for (const auto& output : flow.at("outputs").items())
         require(available.count(output.string()) && exported.insert(output.string()).second,
                 "InvalidProject", "unknown or duplicate exported output");
+    compileGroups(plan, flow, elements, inputs);
     if (auto verify = flow.find("verify")) plan["verify"] = condition(*verify, elements, inputs, {}, false);
-    else require(!sideEffect, "VerificationRequired", "workflow effects need verification");
+    else require(!sideEffect || plan.find("groups"), "VerificationRequired", "workflow effects need verification");
     require(waitWindowMs < timeout, "InvalidProject", "window wait must fit inside the workflow deadline");
     plan["waitWindowMs"] = waitWindowMs;
     require(plan.dump().size() <= 40000, "InvalidProject", "compiled workflow exceeds its storage budget");
@@ -201,6 +250,14 @@ bool observationStep(std::string_view action) {
     return action == "FindElement" || action == "WaitElement" || action == "Assert" || action == "WaitChange";
 }
 bool usesArtifact(const Json& rule) { return hasField(rule, "artifact"); }
+
+const Json* actionGroup(const Json& plan, int index) {
+    if (const auto groups = plan.find("groups")) {
+        for (const auto& group : groups->items())
+            if (index >= group.at("first").number() && index <= group.at("last").number()) return &group;
+    }
+    return nullptr;
+}
 
 void validateProject(const Json& project) {
     require(project.dump().size() <= 48000, "InvalidProject", "project is too large");

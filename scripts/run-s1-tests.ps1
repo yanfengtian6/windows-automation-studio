@@ -19,7 +19,7 @@ $cases = @('studio-chain', 'actions', 'refusal', 'lifecycle', 'worker-crash', 'a
 $images = @('AutomationStudio', 'AutomationAgent', 'AutomationWorker', 'AutomationS1Tests')
 $fixtureNames = @($images + 'AutomationMockTarget' + 'AutomationS0Probe' + 'notepad')
 $existing = @(Get-Process -Name $fixtureNames -ErrorAction SilentlyContinue | ForEach-Object Id)
-if ($Workflow) { $cases += @('workflow-chain', 'workflow-failures', 'workflow-studio') }
+if ($Workflow) { $cases += @('workflow-chain', 'workflow-failures', 'workflow-studio', 'workflow-groups', 'journal-migration') }
 
 function Add-Check($name, $arch, $config, $status, $detail, $artifact, $required = $true) {
     $results.Add([pscustomobject]@{

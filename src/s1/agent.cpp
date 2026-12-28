@@ -39,9 +39,15 @@ public:
         win(one_ != nullptr, "create desktop ownership mutex");
         require(existing != ERROR_ALREADY_EXISTS, "AgentExists", "another Agent owns this desktop");
         testing_ = testDirectory != nullptr;
-        const auto production = userDirectory() + L"\\tasks-" + std::to_wstring(scope_.session) + L"-" + scope_.desktop;
-        if (testing_) Journal::requireProductionIdle(production);
-        journal_ = std::make_unique<Journal>(testing_ ? testDirectory : production);
+        const auto root = userDirectory();
+        const auto production = root + L"\\tasks-user-" + scope_.sid + L"-" + scope_.desktop;
+        auto stable = std::make_unique<Journal>(production);
+        stable->migrate(root, scope_.desktop);
+        if (testing_) {
+            Journal::requireProductionIdle(production);
+            productionGuard_ = std::move(stable);
+            journal_ = std::make_unique<Journal>(testDirectory);
+        } else journal_ = std::move(stable);
         journal_->recover();
     }
 
@@ -93,8 +99,10 @@ private:
     Json releaseIsolation(const Json& args) {
         require(!active_ && lease_.empty() && !storageBlocked_, "Busy", "desktop is occupied or storage needs review");
         require(args.at("inputConfirmed").boolean(), "ConfirmationRequired", "confirm that input is safe");
+        require(args.find("targetConfirmed") && args.at("targetConfirmed").boolean(), "ConfirmationRequired",
+                "operator must explicitly confirm external target safety");
         auto evidence = Json::object({{"operatorSid", utf8(scope_.sid)}, {"reason", textField(args, "reason", 512)},
-            {"inputConfirmed", true}});
+            {"inputConfirmed", true}, {"externalTargetReviewed", true}});
         if (const auto proof = args.find("probe")) {
             const auto found = probes_.find(proof->string());
             require(found != probes_.end() && found->second->record.at("status") == Json("Succeeded") &&
@@ -103,7 +111,7 @@ private:
             const auto& record = found->second->record;
             const auto& observation = record.at("data");
             require(observationValue(observation) && GetTickCount64() -
-                    static_cast<ULONGLONG>(observation.at("sampleTick").number()) <= 60000,
+                    static_cast<ULONGLONG>(observation.at("sampleTick").number()) <= (testing_ ? 1300u : 60000u),
                     "ConfirmationRequired", "readback is unavailable or expired");
             const auto target = Target::fromJson(record.at("targetSnapshot"));
             checkTarget(target, false);
@@ -114,9 +122,6 @@ private:
                         "ConfirmationRequired", "readback belongs to a different target instance");
             evidence["readback"] = observation;
             evidence["probe"] = *proof;
-        } else {
-            require(args.at("targetConfirmed").boolean(), "ConfirmationRequired", "confirm the external target state");
-            evidence["externalTargetReviewed"] = true;
         }
         return journal_->release(evidence);
     }
@@ -297,6 +302,7 @@ private:
         if (workflowRequest) {
             run->record["workflowPlan"] = snapshot;
             run->record["outputs"] = Json::object();
+            if (snapshot.find("groups")) run->record["groupEvidence"] = Json::object();
         }
         persist(*run);
         if (!formal) {
@@ -331,6 +337,18 @@ private:
             require(baseline && ((!requiresTransition(plan) && !changeVerification(*verification)) ||
                     observationValue(*baseline)), "VerificationUnknown", "action requires a trustworthy baseline");
         }
+        if (const auto group = actionGroup(plan, static_cast<int>(index))) {
+            const auto evidence = run.record.at("groupEvidence").find(group->at("id").string());
+            require(evidence && (!group->at("change").boolean() || observationValue(evidence->at("before"))),
+                    "VerificationUnknown", "workflow group requires its own prior observation");
+        }
+        if (const auto groups = plan.find("groups"))
+            for (const auto& group : groups->items()) {
+                if (group.at("last").number() >= static_cast<int64_t>(index)) break;
+                const auto evidence = run.record.at("groupEvidence").find(group.at("id").string());
+                require(evidence && evidence->find("proof") && evidence->at("proof").at("status") == Json("Passed"),
+                        "VerificationUnknown", "prior action group is not verified");
+            }
         windows_.resolve(plan.at("target").string());
         run.outstanding = true;
         const auto permit = utf8(uniqueName());
@@ -360,12 +378,41 @@ private:
         run.releaseFailed |= !result.at("inputReleased").boolean();
         run.outstanding = false;
         run.record["actions"].items().push_back(result);
+        if (plan.find("targetSpec"))
+            run.record["actions"].items().back()["completion"] = status == "Dispatched" ? "DriverReturned" : status;
         if (const auto name = steps[index].find("output")) {
             for (const auto& selected : plan.at("outputs").items()) {
                 if (selected != *name) continue;
                 if (const auto value = observationValue(result.at("detail")))
                     run.record["outputs"][name->string()] = *value;
             }
+        }
+        persist(run);
+        pipe.send(success(), run.end, run.cancellation.get());
+    }
+
+    void groupEvidence(Run& run, Pipe& pipe, const Json& args, bool before) {
+        const int index = intField(args, "index", 0, maxWorkflowSteps - 1);
+        const auto group = actionGroup(planOf(run), index);
+        require(run.formal && group && !run.outstanding &&
+                group->at(before ? "first" : "last").number() == index &&
+                run.record.at("actions").items().size() == static_cast<size_t>(index + (before ? 0 : 1)),
+                "Protocol", "unexpected verification group evidence");
+        const auto name = group->at("id").string();
+        auto& evidence = run.record["groupEvidence"];
+        if (before) {
+            require(!evidence.find(name), "Protocol", "duplicate verification group baseline");
+            require(args.at("observation").dump().size() <= 900, "Limit", "verification baseline is too large");
+            evidence[name] = Json::object({{"before", args.at("observation")}});
+        } else {
+            const auto& proof = args.at("proof");
+            require(proof.dump().size() <= 2200, "Limit", "verification proof is too large");
+            const auto& step = run.record.at("actions").items().back();
+            require(!evidence.at(name).find("proof") && step.at("status") == Json("Dispatched") &&
+                    proof == verificationEvidence(group->at("verify"), evidence.at(name).at("before"),
+                        proof.at("after"), group->at("change").boolean()),
+                    "Protocol", "invalid verification group proof");
+            evidence[name]["proof"] = proof;
         }
         persist(run);
         pipe.send(success(), run.end, run.cancellation.get());
@@ -417,11 +464,16 @@ private:
                     {"total", static_cast<int>(steps.size())}, {"step", steps[index].at("stepId")}});
                 persist(run);
                 pipe.send(success(), run.end, run.cancellation.get());
-            } else if (op == "intent") authorize(run, pipe, args);
+            } else if (op == "group-before" || op == "group-after") groupEvidence(run, pipe, args, op == "group-before");
+            else if (op == "intent") authorize(run, pipe, args);
             else if (op == "step") acceptStep(run, pipe, args);
             else if (op == "final") {
                 require(!run.outstanding, "Protocol", "Worker lost the result of a permitted action");
                 if (run.formal && args.at("ok").boolean()) {
+                    if (const auto groups = snapshot.find("groups"))
+                        for (const auto& group : groups->items())
+                            require(run.record.at("groupEvidence").at(group.at("id").string()).at("proof").at("status") ==
+                                    Json("Passed"), "Protocol", "task completion lacks action group verification");
                     bool skipped = false;
                     if (const auto rule = snapshot.find("verify")) {
                         const auto& proof = args.at("verification");
@@ -487,7 +539,7 @@ private:
                 std::lock_guard guard(mutex_);
                 require(WaitForSingleObject(run.cancellation.get(), 0) == WAIT_TIMEOUT, "Cancelled", "task was cancelled");
                 run.record["status"] = "Preparing";
-                run.record["job"] = utf8(L"Local\\AutomationStudio.Worker." + uniqueName());
+                run.record["job"] = utf8(L"Global\\AutomationStudio.Worker." + uniqueName());
                 if (run.formal) {
                     const auto& steps = planOf(run).at("steps").items();
                     grantForeground = std::any_of(steps.begin(), steps.end(), [](const Json& step) {
@@ -548,6 +600,12 @@ private:
             }
             if (run.record.at("verification").at("status") == Json("Pending"))
                 run.record["verification"]["status"] = "Unknown";
+            if (!completed) {
+                if (const auto groups = run.record.find("groupEvidence"))
+                    for (const auto& [name, evidence] : groups->fields())
+                        if (const auto proof = evidence.find("proof"); proof && proof->at("status") != Json("Passed"))
+                            run.record["verification"] = *proof;
+            }
             const auto& verification = run.record.at("verification").at("status").string();
             const bool unknown = run.outstanding || run.actionUnknown ||
                 (run.possibleEffect && verification != "Passed" && verification != "Failed");
@@ -584,6 +642,7 @@ private:
     Handle one_;
     WindowRegistry windows_;
     std::unique_ptr<Journal> journal_;
+    std::unique_ptr<Journal> productionGuard_;
     bool testing_ = false;
     bool stopping_ = false;
     bool storageBlocked_ = false;

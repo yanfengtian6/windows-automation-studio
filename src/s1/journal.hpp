@@ -10,6 +10,7 @@ int64_t processCreation(HANDLE process);
 class Journal {
 public:
     explicit Journal(std::wstring directory);
+    void migrate(const std::wstring& root, const std::wstring& desktop);
     void recover();
     void persist(const Json& record);
     void archive(const Json& record);
@@ -25,6 +26,7 @@ private:
     std::wstring taskPath(const std::string& id, bool archive) const;
     void storeIsolation(const Json& next);
     std::wstring directory_;
+    s0::Handle writer_;
     Json isolation_;
 };
 

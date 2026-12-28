@@ -19,6 +19,7 @@ std::wstring userDirectory();
 void ensureDirectory(const std::wstring& path);
 bool activeDesktop();
 bool sameUserAtAllowedIntegrity(HANDLE process, bool exact = false);
+bool sameUser(HANDLE process);
 void checkPipeClient(HANDLE pipe);
 DWORD verifyAgentServer(const Scope& scope, HANDLE pipe);
 struct Rejected : Error { using Error::Error; };

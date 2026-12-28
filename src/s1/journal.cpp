@@ -1,5 +1,7 @@
 #include "journal.hpp"
 #include "schema.hpp"
+#include <algorithm>
+#include <tlhelp32.h>
 
 namespace s1 {
 namespace {
@@ -11,9 +13,9 @@ struct Search {
 };
 
 template<class Visitor>
-void visitLive(const std::wstring& directory, Visitor visit) {
+void visitFiles(const std::wstring& directory, const wchar_t* pattern, Visitor visit) {
     WIN32_FIND_DATAW item{};
-    Search search{FindFirstFileW((directory + L"\\task-*.json").c_str(), &item)};
+    Search search{FindFirstFileW((directory + L"\\" + pattern).c_str(), &item)};
     if (search.handle == INVALID_HANDLE_VALUE) {
         const auto error = GetLastError();
         win(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND, "enumerate live task snapshots");
@@ -26,6 +28,9 @@ void visitLive(const std::wstring& directory, Visitor visit) {
     } while (FindNextFileW(search.handle, &item));
     win(GetLastError() == ERROR_NO_MORE_FILES, "finish enumerating live task snapshots");
 }
+
+template<class Visitor>
+void visitLive(const std::wstring& directory, Visitor visit) { visitFiles(directory, L"task-*.json", visit); }
 
 std::string optionalFile(const std::wstring& file) {
     const auto info = GetFileAttributesW(file.c_str());
@@ -52,6 +57,23 @@ bool processGone(const Json& hold) {
     if (stamp && processCreation(worker.get()) != stamp->number()) return true;
     return WaitForSingleObject(worker.get(), 0) == WAIT_OBJECT_0;
 }
+
+void requireLegacyAgentsClosed() {
+    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    win(snapshot != INVALID_HANDLE_VALUE, "list Agent processes before journal migration");
+    Handle processes(snapshot);
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    win(Process32FirstW(processes.get(), &entry) != FALSE, "read process list");
+    do {
+        if (entry.th32ProcessID == GetCurrentProcessId() || _wcsicmp(entry.szExeFile, L"AutomationAgent.exe") != 0) continue;
+        const Handle candidate(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, entry.th32ProcessID));
+        if (!candidate && GetLastError() == ERROR_INVALID_PARAMETER) continue;
+        require(candidate && (WaitForSingleObject(candidate.get(), 0) == WAIT_OBJECT_0 || !sameUser(candidate.get())),
+                "Busy", "close other Agent instances before importing legacy journals");
+    } while (Process32NextW(processes.get(), &entry));
+    win(GetLastError() == ERROR_NO_MORE_FILES, "finish inspecting Agent processes");
+}
 } // namespace
 
 std::string utc() {
@@ -71,6 +93,14 @@ int64_t processCreation(HANDLE process) {
 
 Journal::Journal(std::wstring directory) : directory_(std::move(directory)) {
     ensureDirectory(directory_);
+    const auto lock = CreateFileW((directory_ + L"\\writer.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 0, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    require(lock != INVALID_HANDLE_VALUE, "AgentExists", "another Agent owns this task journal or it cannot be locked");
+    writer_.reset(lock);
+    BY_HANDLE_FILE_INFORMATION identity{};
+    require(GetFileInformationByHandle(writer_.get(), &identity) &&
+            !(identity.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+            identity.nNumberOfLinks == 1, "Storage", "invalid journal lock file");
     ensureDirectory(directory_ + L"\\history");
     ensureDirectory(directory_ + L"\\reviews");
     const auto marker = optionalFile(directory_ + L"\\journal.json");
@@ -82,6 +112,78 @@ Journal::Journal(std::wstring directory) : directory_(std::move(directory)) {
     isolation_.at("holds").items();
     if (guard.empty()) storeIsolation(isolation_);
     if (marker.empty()) writeAtomic(directory_ + L"\\journal.json", Json::object({{"v", 1}}).dump());
+}
+
+void Journal::migrate(const std::wstring& root, const std::wstring& desktop) {
+    WIN32_FIND_DATAW item{};
+    Search search{FindFirstFileW((root + L"\\tasks-*-" + desktop).c_str(), &item)};
+    if (search.handle == INVALID_HANDLE_VALUE) {
+        win(GetLastError() == ERROR_FILE_NOT_FOUND, "enumerate prior session journals");
+        return;
+    }
+    const auto suffix = L"-" + desktop;
+    do {
+        const std::wstring name = item.cFileName;
+        if (name.size() <= 6 + suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+        const auto formerSession = name.substr(6, name.size() - 6 - suffix.size());
+        if (formerSession.find_first_not_of(L"0123456789") != std::wstring::npos) continue;
+        require((item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                !(item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT), "Storage", "invalid legacy journal directory");
+        const auto marker = directory_ + L"\\migrated-" + formerSession + L".json";
+        if (!optionalFile(marker).empty()) continue;
+        requireLegacyAgentsClosed();
+        const auto legacy = root + L"\\" + name;
+        auto next = isolation_;
+        const auto archivedHolds = optionalFile(legacy + L"\\isolation.json");
+        require(optionalFile(legacy + L"\\journal.json").empty() || !archivedHolds.empty(),
+                "Storage", "legacy isolation evidence is missing");
+        if (!archivedHolds.empty()) {
+            const auto old = Json::parse(archivedHolds);
+            version(old);
+            auto& holds = next["holds"].items();
+            for (const auto& hold : old.at("holds").items()) {
+                const auto it = std::find_if(holds.begin(), holds.end(), [&](const Json& current) {
+                    return current.at("execution") == hold.at("execution");
+                });
+                require(it == holds.end() || *it == hold, "Storage", "conflicting legacy isolation evidence");
+                if (it == holds.end()) holds.push_back(hold);
+            }
+            require(holds.size() <= 32, "Storage", "too many legacy isolation records for safe migration");
+        }
+        const auto migrateTasks = [&](bool archived) {
+            const auto source = legacy + (archived ? L"\\history" : L"");
+            visitLive(source, [&](const std::wstring& path) {
+                const auto bytes = fileRead(path);
+                const auto record = Json::parse(bytes);
+                version(record);
+                const auto id = textField(record, "id", 50);
+                const auto target = taskPath(id, archived);
+                require(path.substr(path.find_last_of(L'\\')) == target.substr(target.find_last_of(L'\\')),
+                        "Storage", "legacy task name does not match its identity");
+                require(!archived || terminal(record.at("status").string()), "Storage", "nonterminal legacy archive");
+                const auto current = find(id);
+                require(current.null() || current == record, "Conflict", "duplicate legacy request has different evidence");
+                if (current.null()) writeAtomic(target, bytes);
+                return true;
+            });
+        };
+        migrateTasks(true);
+        migrateTasks(false);
+        visitFiles(legacy + L"\\reviews", L"*.json", [&](const std::wstring& path) {
+            const auto bytes = fileRead(path);
+            const auto audit = Json::parse(bytes);
+            const auto id = textField(audit, "id", 50);
+            require(validId(id), "Storage", "invalid legacy review identifier");
+            const auto target = directory_ + L"\\reviews\\" + wide(id) + L".json";
+            const auto existing = optionalFile(target);
+            require(existing.empty() || Json::parse(existing) == audit, "Storage", "conflicting legacy review");
+            if (existing.empty()) writeAtomic(target, bytes);
+            return true;
+        });
+        storeIsolation(next);
+        writeAtomic(marker, Json::object({{"v", 1}, {"source", utf8(name)}, {"at", utc()}}).dump());
+    } while (FindNextFileW(search.handle, &item));
+    win(GetLastError() == ERROR_NO_MORE_FILES, "finish enumerating legacy journals");
 }
 
 void Journal::requireProductionIdle(const std::wstring& directory) {

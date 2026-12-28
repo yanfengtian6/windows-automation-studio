@@ -4,6 +4,7 @@
 #include "../src/s1/window.hpp"
 #include "../src/s1/workflow.hpp"
 #include "../src/s1/project_view.hpp"
+#include "../src/s1/journal.hpp"
 #include "../src/probes/mock_contract.hpp"
 
 #include <commctrl.h>
@@ -613,12 +614,38 @@ void isolationRecovery(Fixture& test) {
     test.expectedError("ConfirmationRequired", [&] {
         test.rpc("release-isolation", Json::object({{"reason", "fixture reviewed"}, {"inputConfirmed", false}}));
     });
-    const auto probe = test.rpc("inspect", Json::object({{"plan", Json::object({{"target", test.target},
-        {"mode", "review"}, {"rule", locator(mock::applied)}, {"property", "Value"}})}}));
+    const auto readProbe = [&](const std::string& target) {
+        const auto result = test.rpc("inspect", Json::object({{"plan", Json::object({{"target", target},
+            {"mode", "review"}, {"rule", locator(mock::applied)}, {"property", "Value"}})}}));
+        test.await(result.at("id").string());
+        return result;
+    };
+    const auto attempt = [&](const Json& id, bool confirmed) {
+        return test.rpc("release-isolation", Json::object({{"reason", "fixture applied value confirmed independently"},
+            {"inputConfirmed", true}, {"targetConfirmed", confirmed}, {"probe", id}}));
+    };
+    test.expectedError("ConfirmationRequired", [&] { attempt("made-up-review", true); });
+    {
+        platform::ManagedProcess other(platform::sibling(L"AutomationMockTarget.exe"), L"");
+        waitWindow(other, mock::windowClass);
+        std::string id;
+        const auto listed = test.rpc("windows");
+        for (const auto& row : listed.items()) {
+            if (row.at("pid").number() == other.pid()) id = row.at("id").string();
+        }
+        check(!id.empty(), "second fixture was not enumerated");
+        const auto wrong = readProbe(id);
+        test.expectedError("ConfirmationRequired", [&] { attempt(wrong.at("id"), true); });
+        check(other.clean(), "second fixture process did not exit");
+    }
+    auto probe = readProbe(test.target);
+    test.expectedError("ConfirmationRequired", [&] { attempt(probe.at("id"), false); });
+    Sleep(1400);
+    test.expectedError("ConfirmationRequired", [&] { attempt(probe.at("id"), true); });
+    probe = readProbe(test.target);
     const auto read = test.await(probe.at("id").string());
     check(read.at("data").at("value") == Json("55"), "review did not read effective target value");
-    const auto review = test.rpc("release-isolation", Json::object({{"reason", "fixture applied value confirmed independently"},
-        {"inputConfirmed", true}, {"probe", probe.at("id")}}));
+    const auto review = attempt(probe.at("id"), true);
     check(review.at("jobsEmpty").boolean() && review.at("inputClear").boolean() &&
           review.at("readback").at("value") == Json("55") && review.at("operatorSid").isString(),
           "review did not persist process, input, operator and readback evidence");
@@ -679,6 +706,66 @@ Json workflowArgs(const std::string& id, Json project, int frequency) {
 }
 
 Json& projectFlow(Json& project) { return project["flows"].items().at(0); }
+
+void workflowGroups(Fixture& test) {
+    auto source = mockProject();
+    auto& flow = projectFlow(source);
+    auto tail = flow.at("steps").items().back();
+    auto condition = tail.at("condition").fields();
+    condition.erase("comparison");
+    tail["condition"] = condition;
+    flow["steps"].items().back() = tail;
+    compileWorkflow(source, "apply-frequency", Json::object());
+    flow["outputs"] = Json::array();
+    auto& steps = flow["steps"].items();
+    steps.resize(5);
+    steps.push_back(Json::object({{"id", "apply-again"}, {"action", "Click"}, {"element", "apply"}}));
+    const auto same = flow.at("verify");
+    test.expectedError("VerificationRequired", [&] { compileWorkflow(source, "apply-frequency", Json::object()); });
+    source["elements"]["delay"] = locator(mock::check);
+    steps.push_back(Json::object({{"id", "toggle"}, {"action", "Toggle"}, {"element", "delay"}}));
+    flow["groups"] = Json::array({
+        Json::object({{"id", "first-apply"}, {"first", "edit"}, {"last", "apply"}, {"verify", same}}),
+        Json::object({{"id", "second-apply"}, {"first", "apply-again"}, {"last", "apply-again"}, {"verify", same}}),
+        Json::object({{"id", "later"}, {"first", "toggle"}, {"last", "toggle"}, {"verify", Json::object({
+            {"element", "delay"}, {"property", "ToggleState"}, {"expected", "On"}, {"waitMs", 300}})}})
+    });
+    test.rpc("submit-workflow", workflowArgs("group-failure", source, 15));
+    const auto result = test.await("group-failure");
+    const auto& proofs = result.at("groupEvidence");
+    check(result.at("status") == Json("Failed") && result.at("business") == Json("Unknown") &&
+          proofs.at("first-apply").at("proof").at("status") == Json("Passed") &&
+          proofs.at("second-apply").at("proof").at("status") == Json("Unknown") &&
+          !proofs.find("later") && result.at("intents").items().size() == 3 &&
+          send(GetDlgItem(test.mockWindow, mock::check), BM_GETCHECK) == BST_UNCHECKED,
+          "first action masked the critical failure or a later action was dispatched");
+}
+
+void journalMigration(const std::wstring& root) {
+    ensureDirectory(root);
+    const auto legacy = root + L"\\tasks-42-Default";
+    const auto active = root + L"\\stable";
+    const auto old = Json::object({{"v", 1}, {"id", "legacy"}, {"execution", "old-execution"}, {"status", "Succeeded"},
+        {"business", "Verified"}, {"resource", "Available"}, {"cleanupConfirmed", true}, {"request", Json::object()}});
+    {
+        Journal previous(legacy);
+        previous.persist(old);
+        previous.archive(old);
+        previous.hold(old);
+    }
+    {
+        Journal current(active);
+        current.migrate(root, L"Default");
+        check(current.find("legacy") == old && current.quarantined(), "legacy history or isolation was lost");
+        bool refused = false;
+        try { Journal another(active); } catch (const Error& error) { refused = error.code == "AgentExists"; }
+        check(refused, "a second writer opened the same journal");
+        current.release(Json::object({{"reason", "synthetic fixture"}}));
+    }
+    Journal restarted(active);
+    restarted.migrate(root, L"Default");
+    check(restarted.find("legacy") == old && !restarted.quarantined(), "migration was replayed after restart");
+}
 
 void workflowChain(Fixture& test) {
     auto source = mockProject();
@@ -1140,6 +1227,11 @@ int wmain(int argc, wchar_t** argv) {
         check(argc == 3, "usage: AutomationS1Tests <case> <isolated-state-dir>");
         if (!activeDesktop()) throw Skip("interactive input desktop unavailable");
         const std::wstring_view name(argv[1]);
+        if (name == L"journal-migration") {
+            journalMigration(argv[2]);
+            std::puts("PASS");
+            return 0;
+        }
         if (name == L"workflow-notepad") {
             workflowNotepad(argv[2]);
             std::puts("PASS");
@@ -1161,6 +1253,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"workflow-chain") workflowChain(test);
         else if (name == L"workflow-failures") workflowFailures(test);
         else if (name == L"workflow-studio") workflowStudio(test);
+        else if (name == L"workflow-groups") workflowGroups(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;

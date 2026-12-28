@@ -12,5 +12,6 @@ Json resolveWorkflowStep(Json step, const Json& outputs);
 bool windowStep(std::string_view action);
 bool observationStep(std::string_view action);
 bool usesArtifact(const Json& rule);
+const Json* actionGroup(const Json& plan, int index);
 
 } // namespace s1

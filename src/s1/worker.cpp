@@ -141,9 +141,17 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
     }
     int index = 0;
     auto outputs = Json::object();
+    Json groupBefore;
     for (const auto& compiled : plan.at("steps").items()) {
         const auto started = GetTickCount64();
         if (workflow) channel.exchange("progress", Json::object({{"index", index}}));
+        const auto group = actionGroup(plan, index);
+        if (group && group->at("first").number() == index) {
+            groupBefore = uia.observe(group->at("verify"));
+            channel.exchange("group-before", Json::object({{"index", index}, {"observation", groupBefore}}));
+            require(observationValue(groupBefore) || !group->at("change").boolean(),
+                    "VerificationUnknown", "action group has no trustworthy baseline");
+        }
         std::string permit;
         const auto authorize = [&] {
             const auto response = channel.exchange("intent", Json::object({{"index", index}}));
@@ -163,6 +171,7 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
             try {
                 const auto step = workflow ? resolveWorkflowStep(compiled, outputs) : compiled;
                 if (workflow && rule) uia.requireIndependent(*rule, step);
+                if (group) uia.requireIndependent(group->at("verify"), step);
                 result = workflow && (windowStep(action) || observationStep(action))
                     ? workflowObservation(uia, step, channel.ends()) : uia.runStep(step, authorize);
             } catch (const Error& problem) {
@@ -201,6 +210,13 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
         }
         if (action == "GetValue" || action == "ReadProperty")
             require(detail.at("status").string() == "Available", "Unavailable", "requested property is unavailable");
+        if (group && group->at("last").number() == index) {
+            const auto proof = uia.verify(group->at("verify"), groupBefore, group->at("change").boolean());
+            channel.exchange("group-after", Json::object({{"index", index}, {"proof", proof}}));
+            require(proof.at("status") == Json("Passed"),
+                    proof.at("status") == Json("Failed") ? "VerificationFailed" : "VerificationUnknown",
+                    "critical action group did not verify");
+        }
         ++index;
     }
     if (rule) {
@@ -211,7 +227,8 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
             {"message", passed ? "" : "independent target readback did not verify the expected value"},
             {"verification", std::move(result)}}));
     } else {
-        channel.final(Json::object({{"ok", true}, {"verification", Json::object({{"status", "NotRequired"}})}}));
+        channel.final(Json::object({{"ok", true}, {"verification",
+            Json::object({{"status", plan.find("groups") ? "Passed" : "NotRequired"}})}}));
     }
 }
 

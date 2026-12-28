@@ -21,7 +21,7 @@ add_library(AutomationS1Common STATIC
 add_executable(AutomationAgent src/s1/agent.cpp src/s1/journal.cpp cmake/s0.rc)
 add_executable(AutomationWorker src/s1/worker.cpp src/s1/uia.cpp cmake/s0.rc)
 add_executable(AutomationStudio WIN32 src/s1/studio.cpp src/s1/project_view.cpp cmake/s0.rc)
-add_executable(AutomationS1Tests tests/s1_integration.cpp cmake/s0.rc)
+add_executable(AutomationS1Tests tests/s1_integration.cpp src/s1/journal.cpp cmake/s0.rc)
 configure_file(examples/mock-project.json mock-project.json COPYONLY)
 
 foreach(target IN ITEMS AutomationMockTarget AutomationS0Probe AutomationAgent AutomationWorker AutomationStudio AutomationS1Common AutomationS1Tests)
