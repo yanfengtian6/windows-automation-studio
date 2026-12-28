@@ -1,4 +1,6 @@
 #include "workflow.hpp"
+#include "flow_expand.hpp"
+#include "flow_logic.hpp"
 
 #include <algorithm>
 #include <set>
@@ -126,8 +128,15 @@ void compileGroups(Json& plan, const Json& flow, const Json& elements, const Jso
     if (!compiled.items().empty()) plan["groups"] = std::move(compiled);
 }
 
-Json compile(const Json& project, const Json& flow, const Json& supplied, bool templateOnly) {
+Json compile(const Json& project, Json flow, const Json& supplied, bool templateOnly) {
     fields(flow, {"id", "name", "inputs", "steps", "verify", "timeoutMs", "onError", "outputs", "groups"});
+    const bool structured = project.at("v") == Json(2);
+    if (structured) {
+        require(!flow.find("groups"), "InvalidProject", "structured workflows declare verification at the action");
+        const auto expanded = expandWorkflow(flow);
+        flow["steps"] = expanded.at("steps");
+        flow["groups"] = expanded.at("groups");
+    }
     identifier(flow, "id");
     textField(flow, "name", 128);
     const int timeout = intField(flow, "timeoutMs", 500, maxWorkflowMs);
@@ -154,15 +163,17 @@ Json compile(const Json& project, const Json& flow, const Json& supplied, bool t
     for (const auto& input : supplied.fields()) require(definitions.find(input.first), "InvalidProject", "unknown input");
     const auto& elements = project.at("elements");
     const auto& steps = flow.at("steps").items();
-    require(!steps.empty() && steps.size() <= maxWorkflowSteps, "InvalidProject", "invalid step count");
+    require(!steps.empty() && steps.size() <= (structured ? maxWorkflowSteps : 20), "InvalidProject", "invalid step count");
     auto plan = Json::object({{"targetSpec", project.at("target")}, {"target", ""}, {"timeoutMs", timeout},
         {"steps", Json::array()}, {"inputs", inputs}, {"outputs", flow.at("outputs")}});
+    if (structured) plan["controlFlow"] = true;
     std::set<std::string> stepIds, available;
     auto sources = Json::object();
     int waitWindowMs = 0;
     bool sideEffect = false;
     for (const auto& item : steps) {
-        fields(item, {"id", "action", "element", "value", "property", "waitMs", "retries", "output", "condition", "baseline"});
+        fields(item, {"id", "action", "element", "value", "property", "waitMs", "retries", "output", "condition",
+                      "baseline", "test", "guards"});
         const auto action = textField(item, "action", 32);
         const auto id = identifier(item, "id");
         require(stepIds.insert(id).second, "InvalidProject", "duplicate step id");
@@ -171,6 +182,14 @@ Json compile(const Json& project, const Json& flow, const Json& supplied, bool t
         const bool assertion = action == "WaitChange" || action == "Assert";
         const bool needsElement = !assertion && !windowStep(action) && action != "ActivateWindow" && action != "Shortcut";
         auto step = Json::object({{"stepId", id}, {"action", action}});
+        require(structured || (!item.find("test") && !item.find("guards") && !logicStep(action)),
+                "InvalidProject", "control flow requires project version 2");
+        if (structured) step["guards"] = item.at("guards");
+        if (logicStep(action)) {
+            step["test"] = bindLogic(item.at("test"), inputs, available, Json::object());
+            plan["steps"].items().push_back(std::move(step));
+            continue;
+        }
         require(hasField(item, "element") == needsElement && hasField(item, "value") == input &&
                 hasField(item, "condition") == assertion && hasField(item, "property") == (action == "ReadProperty"),
                 "InvalidProject", "step fields do not match the selected action");
@@ -262,7 +281,7 @@ const Json* actionGroup(const Json& plan, int index) {
 void validateProject(const Json& project) {
     require(project.dump().size() <= 48000, "InvalidProject", "project is too large");
     fields(project, {"v", "name", "version", "target", "elements", "flows"});
-    version(project);
+    require(project.at("v") == Json(1) || project.at("v") == Json(2), "Version", "unsupported project version");
     textField(project, "name", 128);
     textField(project, "version", 32);
     const auto& target = project.at("target");

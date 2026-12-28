@@ -1,6 +1,7 @@
 #include "schema.hpp"
 #include "uia.hpp"
 #include "workflow.hpp"
+#include "flow_logic.hpp"
 
 #include <thread>
 
@@ -140,11 +141,19 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
         }
     }
     int index = 0;
-    auto outputs = Json::object();
+    auto context = initialWorkflowContext(plan);
     Json groupBefore;
     for (const auto& compiled : plan.at("steps").items()) {
         const auto started = GetTickCount64();
         if (workflow) channel.exchange("progress", Json::object({{"index", index}}));
+        if (!workflowEnabled(compiled, context)) {
+            auto skipped = readOnly(Json{});
+            skipped["skipped"] = true;
+            skipped["stepId"] = compiled.at("stepId");
+            channel.exchange("step", Json::object({{"index", index}, {"result", skipped}, {"permit", ""}}));
+            ++index;
+            continue;
+        }
         const auto group = actionGroup(plan, index);
         if (group && group->at("first").number() == index) {
             groupBefore = uia.observe(group->at("verify"));
@@ -169,10 +178,11 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
         do {
             ++attempts;
             try {
-                const auto step = workflow ? resolveWorkflowStep(compiled, outputs) : compiled;
+                const auto step = workflow ? resolveWorkflowStep(compiled, context.at("observations")) : compiled;
                 if (workflow && rule) uia.requireIndependent(*rule, step);
                 if (group) uia.requireIndependent(group->at("verify"), step);
-                result = workflow && (windowStep(action) || observationStep(action))
+                if (logicStep(action)) result = readOnly(evaluateWorkflowStep(step, context));
+                else result = workflow && (windowStep(action) || observationStep(action))
                     ? workflowObservation(uia, step, channel.ends()) : uia.runStep(step, authorize);
             } catch (const Error& problem) {
                 require(permit.empty(), "Protocol", "step did not report its granted action");
@@ -198,9 +208,9 @@ void execute(RunChannel& channel, Automation& uia, const Json& plan, const std::
                     const auto saved = detail.find("sampleTick");
                     const auto tick = saved ? saved->number() : static_cast<int64_t>(GetTickCount64());
                     result["detail"]["sampleTick"] = tick;
-                    outputs[key->string()] = Json::object({{"status", "Available"}, {"value", *value}, {"sampleTick", tick}});
                 }
             }
+            updateWorkflowContext(context, compiled, index, result.at("detail"));
         }
         channel.exchange("step", Json::object({{"index", index}, {"result", result}, {"permit", permit}}));
         const auto& detail = result.at("detail");

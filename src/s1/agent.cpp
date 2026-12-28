@@ -2,6 +2,7 @@
 #include "workflow.hpp"
 #include "window.hpp"
 #include "journal.hpp"
+#include "flow_logic.hpp"
 
 #include <algorithm>
 #include <thread>
@@ -18,6 +19,7 @@ std::string cause(const std::exception& error) {
 
 struct Run {
     Json record;
+    Json context;
     Target target;
     Handle targetProcess;
     std::string fault;
@@ -300,6 +302,7 @@ private:
             {"business", "NotApplicable"}, {"actions", Json::array()}, {"intents", Json::array()},
             {"verification", Json::object({{"status", hasField(snapshot, "verify") ? "Pending" : "NotRequired"}})}});
         if (workflowRequest) {
+            run->context = initialWorkflowContext(snapshot);
             run->record["workflowPlan"] = snapshot;
             run->record["outputs"] = Json::object();
             if (snapshot.find("groups")) run->record["groupEvidence"] = Json::object();
@@ -330,6 +333,7 @@ private:
         require(run.formal && !run.outstanding && index == run.record.at("actions").items().size() && index < steps.size(),
                 "Protocol", "unexpected action intent");
         const auto& action = steps.at(index).at("action").string();
+        require(workflowEnabled(steps.at(index), run.context), "Protocol", "authorization for a skipped branch");
         require(dispatches(action) && WaitForSingleObject(run.cancellation.get(), 0) == WAIT_TIMEOUT &&
                 GetTickCount64() < run.end && !storageBlocked_, "Cancelled", "action permission unavailable");
         if (const auto verification = plan.find("verify")) {
@@ -345,6 +349,7 @@ private:
         if (const auto groups = plan.find("groups"))
             for (const auto& group : groups->items()) {
                 if (group.at("last").number() >= static_cast<int64_t>(index)) break;
+                if (!workflowEnabled(steps.at(static_cast<size_t>(group.at("first").number())), run.context)) continue;
                 const auto evidence = run.record.at("groupEvidence").find(group.at("id").string());
                 require(evidence && evidence->find("proof") && evidence->at("proof").at("status") == Json("Passed"),
                         "VerificationUnknown", "prior action group is not verified");
@@ -365,6 +370,10 @@ private:
         require(run.formal && index == run.record.at("actions").items().size() && index < steps.size(),
                 "Protocol", "unexpected step result");
         const auto& result = args.at("result");
+        const auto skipped = result.find("skipped");
+        const auto& step = steps.at(index);
+        require((skipped && skipped->boolean()) == !workflowEnabled(step, run.context),
+                "Protocol", "Worker skipped the wrong branch");
         const auto& status = result.at("status").string();
         require(status == "Dispatched" || status == "Unknown" || status == "NotDispatched",
                 "Protocol", "invalid action result");
@@ -373,6 +382,10 @@ private:
         require(run.outstanding ? permit == run.record.at("intents").items().back().at("permit").string()
                                 : permit.empty(), "Protocol", "step permission mismatch");
         const auto& action = steps[index].at("action").string();
+        if (plan.find("controlFlow") && !result.at("detail").null() && observationValue(result.at("detail")) &&
+            logicStep(action))
+            require(result.at("detail") == evaluateWorkflowStep(step, run.context),
+                    "Protocol", "Worker reported an unexpected branch decision");
         run.possibleEffect |= mutates(action) && status != "NotDispatched";
         run.actionUnknown |= status == "Unknown";
         run.releaseFailed |= !result.at("inputReleased").boolean();
@@ -380,6 +393,7 @@ private:
         run.record["actions"].items().push_back(result);
         if (plan.find("targetSpec"))
             run.record["actions"].items().back()["completion"] = status == "Dispatched" ? "DriverReturned" : status;
+        if (plan.find("targetSpec")) updateWorkflowContext(run.context, step, static_cast<int>(index), result.at("detail"));
         if (const auto name = steps[index].find("output")) {
             for (const auto& selected : plan.at("outputs").items()) {
                 if (selected != *name) continue;
@@ -472,7 +486,9 @@ private:
                 if (run.formal && args.at("ok").boolean()) {
                     if (const auto groups = snapshot.find("groups"))
                         for (const auto& group : groups->items())
-                            require(run.record.at("groupEvidence").at(group.at("id").string()).at("proof").at("status") ==
+                            require(!workflowEnabled(snapshot.at("steps").items().at(static_cast<size_t>(group.at("first").number())),
+                                                     run.context) ||
+                                    run.record.at("groupEvidence").at(group.at("id").string()).at("proof").at("status") ==
                                     Json("Passed"), "Protocol", "task completion lacks action group verification");
                     bool skipped = false;
                     if (const auto rule = snapshot.find("verify")) {

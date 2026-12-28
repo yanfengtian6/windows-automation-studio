@@ -4,7 +4,7 @@
 
 namespace s1 {
 
-inline constexpr int maxWorkflowSteps = 20;
+inline constexpr int maxWorkflowSteps = 32;
 inline constexpr int maxWorkflowMs = 30000;
 void validateProject(const Json& project);
 Json compileWorkflow(const Json& project, const std::string& flow, const Json& inputs);

@@ -1,5 +1,6 @@
 #include "schema.hpp"
 #include "workflow.hpp"
+#include "flow_logic.hpp"
 
 #include <algorithm>
 #include <array>
@@ -74,7 +75,8 @@ bool mutates(std::string_view action) {
 }
 
 bool dispatches(std::string_view action) {
-    return action != "GetValue" && action != "ReadProperty" && !windowStep(action) && !observationStep(action);
+    return action != "GetValue" && action != "ReadProperty" && !windowStep(action) && !observationStep(action)
+        && !logicStep(action);
 }
 
 bool settingsOnly(const Json& plan) {

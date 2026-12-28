@@ -17,7 +17,8 @@ add_executable(AutomationS0Probe
     src/probes/transport.cpp cmake/s0.rc)
 
 add_library(AutomationS1Common STATIC
-    src/s1/json.cpp src/s1/local.cpp src/s1/schema.cpp src/s1/window.cpp src/s1/workflow.cpp)
+    src/s1/json.cpp src/s1/local.cpp src/s1/schema.cpp src/s1/window.cpp src/s1/workflow.cpp
+    src/s1/flow_logic.cpp src/s1/flow_expand.cpp)
 add_executable(AutomationAgent src/s1/agent.cpp src/s1/journal.cpp cmake/s0.rc)
 add_executable(AutomationWorker src/s1/worker.cpp src/s1/uia.cpp cmake/s0.rc)
 add_executable(AutomationStudio WIN32 src/s1/studio.cpp src/s1/project_view.cpp cmake/s0.rc)

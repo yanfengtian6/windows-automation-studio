@@ -741,6 +741,40 @@ void workflowGroups(Fixture& test) {
           "first action masked the critical failure or a later action was dispatched");
 }
 
+void workflowBranches(Fixture& test) {
+    auto source = mockProject();
+    source["v"] = 2;
+    auto fields = projectFlow(source).fields();
+    fields.erase("verify");
+    auto& flow = projectFlow(source);
+    flow = std::move(fields);
+    flow["inputs"] = Json::object({{"limit", Json::object({{"type", "number"}, {"default", 5}})}});
+    flow["outputs"] = Json::array({"yes", "no"});
+    flow["steps"] = Json::parse(R"([
+        {"id":"read","action":"GetValue","element":"effective","output":"prior"},
+        {"id":"choice","action":"If","test":{"op":"All","conditions":[
+            {"op":"Contains","left":{"output":"prior"},"right":"1"},
+            {"op":"GreaterOrEqual","left":{"input":"limit"},"right":5.0},
+            {"op":"Not","conditions":[{"op":"Equal","left":true,"right":false}]}]},
+         "then":[{"id":"true-path","action":"FindElement","element":"frequency","output":"yes"}],
+         "else":[{"id":"false-path","action":"FindElement","element":"apply","output":"no"}]}])");
+    for (const auto& trial : {std::pair{"branch-true", 5}, std::pair{"branch-false", 2}}) {
+        test.rpc("submit-workflow", Json::object({{"project", source}, {"flow", "apply-frequency"},
+            {"id", trial.first}, {"inputs", Json::object({{"limit", trial.second}})}}));
+        const auto record = test.await(trial.first);
+        const auto& outputs = record.at("outputs");
+        check(record.at("status") == Json("Succeeded") && record.at("actions").items().size() == 4 &&
+            outputs.find(trial.second == 5 ? "yes" : "no") && !outputs.find(trial.second == 5 ? "no" : "yes"),
+            "conditional workflow executed the wrong branch");
+    }
+    flow["steps"].items().at(1)["test"] = Json::parse(R"({"op":"LessThan","left":{"output":"prior"},"right":3})");
+    test.rpc("submit-workflow", Json::object({{"project", source}, {"flow", "apply-frequency"}, {"id", "branch-unknown"},
+        {"inputs", Json::object()}}));
+    const auto refused = test.await("branch-unknown");
+    check(refused.at("code") == Json("ConditionUnknown") && refused.at("actions").items().size() == 2 &&
+          refused.at("intents").items().empty(), "type mismatch selected a branch");
+}
+
 void journalMigration(const std::wstring& root) {
     ensureDirectory(root);
     const auto legacy = root + L"\\tasks-42-Default";
@@ -1254,6 +1288,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"workflow-failures") workflowFailures(test);
         else if (name == L"workflow-studio") workflowStudio(test);
         else if (name == L"workflow-groups") workflowGroups(test);
+        else if (name == L"workflow-branches") workflowBranches(test);
         else throw std::runtime_error("unknown S1 regression case");
         std::puts("PASS");
         return 0;
