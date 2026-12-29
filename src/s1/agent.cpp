@@ -4,6 +4,7 @@
 #include "journal.hpp"
 #include "flow_logic.hpp"
 #include "tcp.hpp"
+#include "automation_version.h"
 
 #include <algorithm>
 #include <deque>
@@ -253,7 +254,7 @@ private:
             require(!remote && caller && tcp_ && args.fields().empty(), "AccessDenied", "loopback entrance is disabled");
             return tcp_->ticket();
         }
-        if (op == "version") return Json::object({{"version", "0.3.0"}, {"protocol", 1}, {"projectSchema", 2}});
+        if (op == "version") return Json::object({{"version", AUTOMATION_VERSION}, {"protocol", 1}, {"projectSchema", 2}});
         if (op == "validate-workflow") {
             require(args.fields().size() == 3, "InvalidProject", "unexpected validation fields");
             const auto plan = compileWorkflow(args.at("project"), textField(args, "flow", 50), args.at("inputs"));

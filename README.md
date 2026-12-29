@@ -207,7 +207,7 @@ AI 作为辅助能力，不替代确定性执行引擎及安全权限管理。
 
 ## 11. 当前项目状态
 
-当前开发候选版本为 v0.3.0，S3 已通过人工验收。第一次使用可跟着模拟软件练习。[S3 使用手册](docs/USER-GUIDE.md)
+首个公开版本为 v0.1.0，包含已验收的 S3 功能和旧任务恢复修复。Windows 11 用户可下载对应架构的 ZIP，解压后运行 `AutomationStudio.exe`。[GitHub 发布页](https://github.com/yanfengtian6/windows-automation-studio/releases/tag/v0.1.0) · [使用手册](docs/USER-GUIDE.md)
 
 当前优先目标：
 
@@ -261,7 +261,7 @@ Agent 的任务记录与 Studio 的元素资源分别保存于当前用户的 Wi
 
 验证会记录操作前后读值。启动、切换等动作需要观察到本次状态变化。显式选中「已满足则跳过设置」只适用于幂等 SetValue。验证元素选定后可按实际支持的属性选择等于、不等于、包含、数值范围或变化。数值范围填写 JSON 数组，例如 [1500, 1600]。
 
-Studio 在发送前写入请求 ID 和完整请求。重开后自动查询同一 ID。只有 Agent 明确表示查无此请求时，才可选择「重发原请求」。终态任务归档后可通过「查任务」按 ID 查询，归档记录仍参与请求去重。
+Studio 在发送前写入请求 ID 和完整请求。重开后自动查询同一 ID。Agent 查无记录时，可选择「放弃等待」或「重发原请求」。放弃前重新查询，仍查无记录时保留原请求备查，并释放本地待确认槽位。终态任务归档后可通过「查任务」按 ID 查询，归档记录仍参与请求去重。
 
 通过「查看隔离」检查关联任务、Worker、业务状态和清理证据。输入复核原因后点「复核解除」，选择由 Worker 回读控件并确认，或确认已经人工核实外部业务状态。Agent 仍须确认旧进程及 Job 树退出、桌面可用和输入空闲，才会持久化解除隔离。
 
@@ -294,7 +294,7 @@ Studio 在发送前写入请求 ID 和完整请求。重开后自动查询同一
 
 手册包含启动程序、拾取控件、运行示例、核对生效值和查看任务历史的完整步骤。[S3 使用手册](docs/USER-GUIDE.md)
 
-在已解锁的 Windows 11 桌面运行 `.\scripts\run-s3-tests.ps1`。它依次执行 S0 和 S1～S3 回归并检查 x86、x64 的 Debug 和 Release 导入。报告分别写入 `out/reports` 和 `out/s3-reports`。使用 `scripts/package-s3.ps1` 的 `-S0Report` 与 `-S3Report` 参数传入同一干净提交的报告，生成 `out/releases/v0.3.0/<提交前 12 位>/`。
+在已解锁的 Windows 11 桌面运行 `.\scripts\run-s3-tests.ps1`。它依次执行 S0 和 S1～S3 回归并检查 x86、x64 的 Debug 和 Release 导入。报告分别写入 `out/reports` 和 `out/s3-reports`。使用 `scripts/package-s3.ps1` 的 `-S0Report` 与 `-S3Report` 参数传入同一干净提交的报告，生成 `out/releases/v<版本>/<提交前 12 位>/` 下的免安装 ZIP 和 SHA-256 清单。
 
 版本 2 项目支持 If、Repeat、While、Group 及 SetLocal。条件支持显式字符串、数值与布尔比较，以及 All、Any、Not 组合。整数与浮点数按数值比较，字符串和数字使用各自类型。条件缺少值或类型不匹配时停止。固定循环及有界条件循环最多八次，流程配置最多四层嵌套，展开后最多 32 步。While 达到上限且条件仍为真时以 LoopLimit 结束。版本 1 的顺序项目继续使用原格式。
 

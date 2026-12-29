@@ -1,16 +1,11 @@
-# Windows Automation Studio v0.3.0 使用手册
+# Windows Automation Studio v0.1.0 使用手册
 
 本手册使用自带的模拟软件。照着做一遍，你可以识别目标控件、运行流程、从目标读回实际生效值，并在任务历史中核对结果。
 
 ## 1. 启动模拟软件和 Studio
 
-1. 在这台 Windows 11 电脑上，把下面的路径粘到文件资源管理器的地址栏并回车。
-
-   ```text
-   D:\code_2026\windows-automation-studio\out\releases\v0.3.0\421a0b5ebd3c
-   ```
-
-2. 进入 `x64` 文件夹，双击 `AutomationMockTarget.exe`，再双击 `AutomationStudio.exe`。
+1. 从发布页下载 ZIP。64 位 Windows 11 选 `WindowsAutomationStudio-v0.1.0-windows-x64.zip`。需要 32 位程序时选文件名以 `windows-x86.zip` 结尾的版本。右键 ZIP，选择「全部解压缩」。[GitHub 发布页](https://github.com/yanfengtian6/windows-automation-studio/releases/tag/v0.1.0)
+2. 打开解压后的文件夹，双击 `AutomationMockTarget.exe`，再双击 `AutomationStudio.exe`。保留同目录的 Agent 和 Worker。
 3. 等 Studio 顶部显示「Agent 已连接」。Studio 会连接或启动同目录的 Agent，Worker 会在需要时由 Agent 启动。练习时只打开一个模拟目标窗口。
 4. 保持桌面解锁。流程运行期间，把鼠标和键盘留给程序，先等任务结束再切换窗口或手动修改目标。
 
@@ -27,7 +22,7 @@
 ## 2. 打开示例，先只读取，再自动应用
 
 1. 在 Studio 主窗口点击「项目与流程」，然后点击「打开」。
-2. 在第 1 节所示的候选包根目录选择 `platform-project.json`。文件和 `x64` 文件夹同级。也可以使用仓库里的同一示例。[打开示例文件](../examples/platform-project.json)
+2. 在解压后的程序目录选择 `platform-project.json`。它和 `AutomationStudio.exe` 在同一目录。
 3. 「选择流程」选 `conditional-frequency`。在「本次运行输入（JSON）」中用以下内容替换原有输入。
 
    ```json
@@ -86,21 +81,22 @@
 
 | 遇到的情况 | 处理方式 |
 | --- | --- |
-| 文件对话框找不到项目 | 返回候选包根目录，选择与 `x64` 同级的 `platform-project.json`。 |
+| 文件对话框找不到项目 | 返回解压目录，选择与 `AutomationStudio.exe` 同级的 `platform-project.json`。 |
 | 没找到窗口，或窗口引用失效 | 确认模拟目标已打开。刷新窗口并重新选择实例。 |
 | 提示目标或元素有歧义 | 只保留一个模拟目标，并确认规则唯一匹配后再执行。 |
-| Studio 无法连接 Agent | 确认使用同一个候选包目录和同一个 Windows 用户。若此前运行了其他版本，先确认该版本没有活动任务，再退出旧版 Agent 并重新打开当前 Studio。 |
+| 顶部提示「原请求查无记录 · 请处理」 | 回到 Studio 主窗口，点击底部「放弃等待」并确认。Studio 会再次查询 Agent，把查无记录的旧请求保留备查，然后允许重新运行示例。只有确实想以旧参数执行时，才选择「重发原请求」。 |
+| Studio 无法连接 Agent | 确认使用同一个程序包目录和同一个 Windows 用户。若此前运行了其他版本，先确认该版本没有活动任务，再退出旧版 Agent 并重新打开当前 Studio。 |
 | 点击运行后没有立即看到新值 | 查任务历史中的状态和错误。已勾选 **Delay apply** 时，等待读回验证完成。 |
 
 ## 附录：在 PowerShell 运行同一个只读流程
 
-保持同一候选包的 Studio、Agent 和模拟目标可用。在候选包根目录打开 PowerShell，再运行以下命令。
+保持同一程序包的 Studio、Agent 和模拟目标可用。在程序包根目录打开 PowerShell，再运行以下命令。
 
 ```powershell
-.\x64\AutomationCLI.exe version
+.\AutomationCLI.exe version
 $id = "mock-read-$(Get-Date -Format yyyyMMdd-HHmmss-fff)"
-'{"frequency":1575.42,"applyChanges":false}' | .\x64\AutomationCLI.exe submit .\platform-project.json conditional-frequency - $id --wait 15000
-.\x64\AutomationCLI.exe query $id
+'{"frequency":1575.42,"applyChanges":false}' | .\AutomationCLI.exe submit .\platform-project.json conditional-frequency - $id --wait 15000
+.\AutomationCLI.exe query $id
 ```
 
 `--wait 15000` 限制客户端等待时间。若 CLI 返回 `ClientWaitTimedOut`，用原 ID 执行 `query` 查看结果，Agent 仍可能在处理该任务。

@@ -1,4 +1,5 @@
 #include <winsock2.h>
+#include "automation_version.h"
 #include "../src/s1/local.hpp"
 #include "../src/s1/schema.hpp"
 #include "../src/s1/studio_ids.hpp"
@@ -977,7 +978,7 @@ void cliClient(Fixture& test) {
     writeAtomic(project, mockProject().dump());
     writeAtomic(input, R"({"frequency":156.75})");
     const auto files = platform::quoted(project) + L" apply-frequency " + platform::quoted(input);
-    check(cli(test, L"version").second.at("data").at("version") == Json("0.3.0"), "CLI version response invalid");
+    check(cli(test, L"version").second.at("data").at("version") == Json(AUTOMATION_VERSION), "CLI version response invalid");
     check(cli(test, L"validate " + files).second.at("data").at("valid").boolean(), "CLI validation failed");
     check(cli(test, L"query absent").first == 3, "CLI misclassified a rejected query");
     const auto slow = test.plan(Json::array({step("GetValue", locator(mock::applied))}), {}, 12000);
@@ -1071,7 +1072,7 @@ void tcpClient(Fixture& test) {
     const auto batch = callLoopbackBatch(test.scope_, {request("Ping"), request("GetVersion"),
         request("QueryTask", Json::object({{"id", "both"}}))});
     check(batch.size() == 3 && batch[0].at("waiting") == Json(2) &&
-          batch[1].at("version") == Json("0.3.0") && batch[2].at("status") == Json("Queued"),
+          batch[1].at("version") == Json(AUTOMATION_VERSION) && batch[2].at("status") == Json("Queued"),
           "framed TCP stream failed or duplicate submission consumed a queue slot");
     test.rpc("cancel", Json::object({{"id", "tcp-head"}}));
     const auto result = test.await("both");
@@ -1374,6 +1375,61 @@ void workflowStudio(Fixture& test) {
     std::puts("Studio native project open, edit, reorder, save, export, import, single-step preflight and run verified");
 }
 
+void missingSubmission(Fixture& test) {
+    const auto id = utf8(uniqueName());
+    const auto original = request("submit-workflow", Json::object({{"id", id}, {"project", mockProject()},
+        {"flow", "apply-frequency"}, {"inputs", Json::object({{"frequency", 1200}})}}));
+    const auto pendingPath = test.elements_ + L".pending.json";
+    const auto archivePath = test.elements_ + L".dismissed-" + wide(id) + L".json";
+    writeAtomic(pendingPath, Json::object({{"v", 1}, {"pending", original}}).dump());
+    test.launchStudio();
+    const auto dismiss = GetDlgItem(test.studio, ui::dismissOriginal);
+    check(poll(3200, [&] { return IsWindowEnabled(dismiss) != FALSE; }),
+          "Studio did not offer recovery for the missing task");
+    check(Json::parse(fileRead(pendingPath)).at("pending") == original && fileRead(archivePath, true).empty(),
+          "Studio discarded the original without confirmation");
+
+    const auto answer = [&](WPARAM choice) {
+        win(PostMessageW(test.studio, WM_COMMAND, MAKEWPARAM(ui::dismissOriginal, BN_CLICKED), 0) != FALSE,
+            "open missing request confirmation");
+        const auto dialog = waitWindow(*test.studioProcess, L"#32770");
+        check(GetWindow(dialog, GW_OWNER) == test.studio && text(dialog) == L"放弃等待",
+              "unexpected missing request confirmation");
+        send(dialog, WM_COMMAND, choice, reinterpret_cast<LPARAM>(GetDlgItem(dialog, static_cast<int>(choice))));
+        check(poll(1500, [&] { return !IsWindow(dialog); }), "missing request confirmation did not close");
+    };
+    answer(IDNO);
+    check(Json::parse(fileRead(pendingPath)).at("pending") == original,
+          "declining to stop waiting changed the original");
+    answer(IDYES);
+    check(poll(4400, [&] { return Json::parse(fileRead(pendingPath)).at("pending").null(); }),
+          "confirmed recovery did not clear the pending slot");
+    check(Json::parse(fileRead(archivePath)) == original, "recovery did not archive the original payload");
+    test.expectedError("NotFound", [&] { test.status(id); });
+    check(text(GetDlgItem(test.mockWindow, mock::applied)) == mock::initialParameter,
+          "recovery replayed the abandoned request");
+
+    command(test.studio, ui::project);
+    const auto editor = waitWindow(*test.studioProcess, projectUi::viewClass);
+    projectFile(editor, projectUi::openProject, platform::sibling(L"..\\platform-project.json"));
+    const auto status = GetDlgItem(editor, projectUi::state);
+    const auto input = GetDlgItem(editor, projectUi::inputValues);
+    set(input, L"{\"frequency\":1575.42,\"applyChanges\":false}");
+    command(editor, projectUi::runFlow);
+    check(poll(10000, [&] {
+        const auto result = text(status);
+        return result.find(L"Succeeded") != std::wstring::npos && result.find(L"\"actual\":\"1\"") != std::wstring::npos;
+    }), "Studio did not run the guide's read-only example after recovery");
+    set(input, L"{\"frequency\":1575.42,\"applyChanges\":true}");
+    command(editor, projectUi::runFlow);
+    check(poll(10000, [&] {
+        const auto result = text(status);
+        return result.find(L"Succeeded") != std::wstring::npos && result.find(L"\"actual\":\"1575.42\"") != std::wstring::npos;
+    }) && text(GetDlgItem(test.mockWindow, mock::applied)) == L"1575.42",
+          "Studio did not verify the new value after recovery");
+    std::puts("missing request confirmation, original archive, no replay and both guide runs verified");
+}
+
 void platformStudio(Fixture& test) {
     namespace taskUi = s1::task_controls;
     test.launchStudio();
@@ -1665,6 +1721,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (name == L"cleanup-isolation") cleanupFailure(test);
         else if (name == L"verification-policy") verificationPolicy(test);
         else if (name == L"reconnect-submission") reconnectSubmission(test);
+        else if (name == L"missing-submission") missingSubmission(test);
         else if (name == L"history-retention") historyRetention(test);
         else if (name == L"isolation-recovery") isolationRecovery(test);
         else if (name == L"ipc-boundary") ipcBoundary(test);

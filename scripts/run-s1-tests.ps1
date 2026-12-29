@@ -18,7 +18,7 @@ $reportDir = Join-Path $S0Root "out\$stage-reports\$stamp"
 $null = New-Item -ItemType Directory -Path $reportDir
 $results = New-Object 'System.Collections.Generic.List[object]'
 $cases = @('studio-chain', 'actions', 'refusal', 'lifecycle', 'worker-crash', 'agent-restart', 'cleanup-isolation',
-    'verification-policy', 'reconnect-submission', 'history-retention', 'isolation-recovery', 'ipc-boundary')
+    'verification-policy', 'reconnect-submission', 'missing-submission', 'history-retention', 'isolation-recovery', 'ipc-boundary')
 $images = @('AutomationStudio', 'AutomationAgent', 'AutomationWorker', 'AutomationS1Tests')
 if ($Platform) {
     $cases += @('workflow-branches', 'workflow-loops', 'task-queue', 'task-storage',

@@ -65,6 +65,8 @@ S0 探针的监督进程将整棵测试进程树绑定到 Kill-on-close Job，�
 - 用户确认 v0.3.0 候选通过 S3 人工验收。对应代码提交为 `421a0b5ebd3c2e10b55d2f25ce9b6ad7b28c0cd0`。本地候选目录为 `out/releases/v0.3.0/421a0b5ebd3c/`，包含 x86、x64 Release 程序、合成项目、两份测试报告与 SHA-256 清单。[模拟软件使用手册](USER-GUIDE.md)
 - 候选报告来自上述干净提交。Windows 11 本地门禁覆盖 x86、x64 的 Debug 和 Release、模拟目标、记事本和 Windows 7 静态导入检查。S0 回归为 110 PASS、0 FAIL、6 NOT_RUN，S1～S3 联合门禁为 127 PASS、0 FAIL、6 NOT_RUN。
 - Windows 7 SP1 和 Windows 10 实机、多显示器、工业软件、整机重启和局域网加密传输仍为 NOT_RUN。Agent 进程异常退出后的恢复已验证。整机重启单独取证，Windows 系统兼容性按对应实机结果确认。
+- 旧请求恢复修复已在 Windows 11 的 x86、x64 Release 上验证。两种构建均覆盖 Agent 查无原请求、确认后保留原请求并解除等待、断线恢复及模拟目标流程。Studio 的 Windows 7 静态导入检查通过。
+- 首个公开版本从 `v0.1.0` 开始，包含 S3 和旧请求恢复修复。`v0.3.0` 是此前的本地候选标识。公开版本使用 Git 标签和带版本号的 x86、x64 ZIP。
 
 ## 实施约束
 

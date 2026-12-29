@@ -30,7 +30,12 @@ foreach ($case in 'tcp-client','workflow-notepad','platform-studio','platform-ex
     }
 }
 
-$version = 'v0.3.0'
+$cmake = Get-Content -LiteralPath (Join-Path $S0Root 'CMakeLists.txt') -Raw
+if ($cmake -notmatch '(?m)^project\(WindowsAutomationStudio VERSION (\d+\.\d+\.\d+)\s') {
+    throw 'Cannot read the product version from CMakeLists.txt.'
+}
+$productVersion = $Matches[1]
+$version = "v$productVersion"
 $destination = Join-Path $S0Root "out\releases\$version\$($head.Substring(0, 12))"
 $null = New-Item -ItemType Directory -Path $destination -Force
 $artifacts = @(
@@ -39,7 +44,7 @@ $artifacts = @(
         $null = New-Item -ItemType Directory -Path $binaryDir -Force
         foreach ($name in 'AutomationStudio.exe','AutomationAgent.exe','AutomationWorker.exe','AutomationCLI.exe','AutomationMockTarget.exe') {
             $source = Get-Item -LiteralPath (Join-Path $S0Root "out\$arch\Release\$name")
-            if ($source.VersionInfo.ProductVersion -ne '0.3.0') { throw "Rerun S3 to refresh $($source.FullName)." }
+            if ($source.VersionInfo.ProductVersion -ne $productVersion) { throw "Rerun S3 to refresh $($source.FullName)." }
             $target = Join-Path $binaryDir $name
             Copy-Item -LiteralPath $source.FullName -Destination $target -Force
             [ordered]@{path = "$arch/$name"; bytes = $source.Length
@@ -49,6 +54,7 @@ $artifacts = @(
 )
 $files = [ordered]@{
     'README.md' = (Join-Path $S0Root 'README.md')
+    'USER-GUIDE.md' = (Join-Path $S0Root 'docs\USER-GUIDE.md')
     'mock-project.json' = (Join-Path $S0Root 'examples\mock-project.json')
     'platform-project.json' = (Join-Path $S0Root 'examples\platform-project.json')
     'TCP-PROTOCOL.md' = (Join-Path $S0Root 'docs\TCP-PROTOCOL.md')
@@ -63,4 +69,16 @@ foreach ($entry in $files.GetEnumerator()) {
 $restart = $platform.results | Where-Object name -eq 'windows-restart'
 [ordered]@{version = $version; gitHead = $head; windowsRestart = $restart.status; artifacts = $artifacts} |
     ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $destination 'manifest.json') -Encoding UTF8
-Write-Host "Candidate directory $destination"
+
+$checksums = foreach ($arch in 'x86','x64') {
+    $name = "WindowsAutomationStudio-$version-windows-$arch.zip"
+    $zip = Join-Path $destination $name
+    $packageFiles = @(Get-ChildItem -LiteralPath (Join-Path $destination $arch) -File | Select-Object -ExpandProperty FullName)
+    foreach ($file in 'USER-GUIDE.md','mock-project.json','platform-project.json') {
+        $packageFiles += Join-Path $destination $file
+    }
+    Compress-Archive -LiteralPath $packageFiles -DestinationPath $zip -Force
+    '{0}  {1}' -f (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant(), $name
+}
+$checksums | Set-Content -LiteralPath (Join-Path $destination 'SHA256SUMS.txt') -Encoding ASCII
+Write-Host "Release directory $destination"

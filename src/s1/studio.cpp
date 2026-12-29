@@ -330,6 +330,7 @@ private:
         button(isolation, L"查看隔离");
         button(releaseIsolation, L"复核解除");
         button(retryOriginal, L"重发原请求");
+        button(dismissOriginal, L"放弃等待");
         edit(logBox, nullptr, ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL);
         font();
         try {
@@ -420,11 +421,12 @@ private:
         put(allowSatisfied, x + third + 6, row + 173, third + 10, 28);
         put(run, x + right - 98, row + 173, 98, 28);
         put(footer, 12, bottom + 8, 120, 23);
-        put(recoveryText, 138, bottom + 2, w - 554, 25);
-        put(history, w - 408, bottom + 2, 86, 25);
-        put(isolation, w - 316, bottom + 2, 91, 25);
-        put(releaseIsolation, w - 219, bottom + 2, 91, 25);
-        put(retryOriginal, w - 122, bottom + 2, 110, 25);
+        put(recoveryText, 138, bottom + 2, w - 654, 25);
+        put(history, w - 508, bottom + 2, 86, 25);
+        put(isolation, w - 416, bottom + 2, 91, 25);
+        put(releaseIsolation, w - 319, bottom + 2, 91, 25);
+        put(retryOriginal, w - 222, bottom + 2, 110, 25);
+        put(dismissOriginal, w - 106, bottom + 2, 94, 25);
         put(logBox, 12, bottom + 30, w - 24, height - bottom - 40);
     }
     void rpc(Json requestData, Completion done, bool delegateForeground = false) {
@@ -665,7 +667,9 @@ private:
         }
         EnableWindow(h(run), supported && activeTask_.empty() && lease_.empty() && !submitting_ && !pendingBlocked_);
         EnableWindow(h(stop), !activeTask_.empty());
-        EnableWindow(h(retryOriginal), !pending_.null() && statusMissing_ && !submitting_);
+        const bool canResolve = !pending_.null() && statusMissing_ && !submitting_ && !dismissRequested_;
+        EnableWindow(h(retryOriginal), canResolve);
+        EnableWindow(h(dismissOriginal), canResolve);
         EnableWindow(h(activateFirst), action == "Click" || action == "DoubleClick" || action == "SendKeys");
     }
     std::wstring pendingPath() const { return resourcesPath_ + L".pending.json"; }
@@ -683,7 +687,7 @@ private:
         }
         return item;
     }
-    void saveSubmission(const Json& envelope) {
+    void saveSubmission(const Json& envelope, bool archiveOriginal = false) {
         const Handle lock(CreateMutexW(nullptr, FALSE, (scope_.mutex() + L".StudioSubmission").c_str()));
         require(lock != nullptr, "Storage", "cannot protect Studio submission record");
         const auto acquired = WaitForSingleObject(lock.get(), 350);
@@ -692,6 +696,14 @@ private:
         const auto current = savedSubmission();
         if (!current.null()) require(current == (envelope.null() ? pending_ : envelope), "Busy",
                                      "another Studio has an unresolved submission");
+        if (!envelope.null() && !pending_.null())
+            require(current == pending_, "Busy", "original submission was already resolved in another Studio");
+        if (archiveOriginal) {
+            const auto archived = resourcesPath_ + L".dismissed-" + wide(activeTask_) + L".json";
+            const auto previous = fileRead(archived, true);
+            if (previous.empty()) writeAtomic(archived, pending_.dump());
+            else require(Json::parse(previous) == pending_, "Storage", "original request archive differs");
+        }
         writeAtomic(pendingPath(), Json::object({{"v", 1}, {"pending", envelope}}).dump());
         pending_ = envelope;
     }
@@ -718,7 +730,7 @@ private:
             }
         }, [this](Json data, const std::string& error) {
             submitting_ = false;
-            if (!error.empty()) log(L"提交结果未知，保留原任务 " + wide(activeTask_));
+            if (!error.empty()) log(L"提交结果未知，保留原任务 " + wide(activeTask_) + L"  " + wide(error));
             else if (const auto rejected = data.find("rejected")) {
                 log(L"提交被明确拒绝  " + wide(rejected->string()));
                 if (pending_.at("op") == Json("submit-workflow")) projects_.update(L"提交被明确拒绝，请查看日志");
@@ -791,6 +803,7 @@ private:
         const auto id = record.at("id").string();
         const auto label = state + " · " + id;
         statusMissing_ = false;
+        dismissRequested_ = false;
         if (label != lastState_) log(L"任务 " + wide(label));
         lastState_ = label;
         set(header, L"Agent 已连接   ·   Worker " +
@@ -821,8 +834,8 @@ private:
             if (const auto outputs = record.find("outputs")) log(L"流程输出 " + wide(outputs->dump()));
             if (!pending_.null()) saveSubmission(Json{});
             activeTask_.clear();
-            updateActions();
         }
+        updateActions();
     }
     void cancelActive() {
         if (activeTask_.empty()) return;
@@ -833,6 +846,23 @@ private:
                 if (error.empty()) taskState(data);
                 else log(wide(error));
             });
+    }
+    void resolveMissingSubmission(bool resend) {
+        if (!statusMissing_ || pending_.null() || submitting_ || dismissRequested_) return;
+        const auto id = activeTask_;
+        const auto message = resend
+            ? L"重发会按原参数提交任务，可能对目标执行操作。确认重发原请求？"
+            : L"Agent 查无此请求。放弃等待会保留原请求备查，并允许提交新任务。"
+              L"如涉及实际设备，请先核对现场状态。确认放弃等待？";
+        if (MessageBoxW(window_, message, resend ? L"重发原请求" : L"放弃等待",
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES ||
+            id != activeTask_ || !statusMissing_ || pending_.null() || submitting_ || dismissRequested_) return;
+        if (resend) beginSubmission(pending_, false);
+        else {
+            dismissRequested_ = true;
+            nextStatus_ = 0;
+            updateActions();
+        }
     }
     void openProject() {
         auto spec = Json::object({{"image", "AutomationMockTarget.exe"}, {"class", "AutomationMockTarget.S0"}});
@@ -953,6 +983,7 @@ private:
         if (!activeTask_.empty() && !statusPending_ && !submitting_ && GetTickCount64() >= nextStatus_) {
             statusPending_ = true;
             const auto id = activeTask_;
+            const bool dismiss = dismissRequested_;
             const auto scope = scope_;
             background_.post([scope, id] {
                 try { return Json::object({{"record", call(scope, request("status", Json::object({{"id", id}})))}}); }
@@ -960,14 +991,35 @@ private:
                     if (error.code != "NotFound") throw;
                     return Json::object({{"missing", true}});
                 }
-            }, [this, id](Json data, const std::string& error) {
+            }, [this, id, dismiss](Json data, const std::string& error) {
                 statusPending_ = false;
-                if (id != activeTask_) return;
+                if (id != activeTask_ || submitting_) return;
+                if (dismiss) dismissRequested_ = false;
+                const bool wasMissing = statusMissing_;
                 statusMissing_ = error.empty() && hasField(data, "missing");
                 if (error.empty() && !statusMissing_) taskState(data.at("record"));
                 else {
-                    nextStatus_ = deadline(950);
-                    set(header, (statusMissing_ ? L"Agent 尚未找到原请求  " : L"连接待恢复  ") + wide(id));
+                    if (dismiss && statusMissing_) {
+                        try {
+                            saveSubmission(Json{}, true);
+                            activeTask_.clear();
+                            statusMissing_ = false;
+                            set(header, L"Agent 已连接   ·   可以提交新任务");
+                            projects_.update(L"已放弃等待旧请求，可以运行新流程");
+                            log(L"已保留原请求备查并放弃等待 " + wide(id));
+                        } catch (const std::exception& problem) {
+                            log(L"未能放弃等待，原请求仍保留  " + wide(problem.what()));
+                        }
+                    }
+                    if (!activeTask_.empty()) {
+                        nextStatus_ = dismissRequested_ ? 0 : deadline(950);
+                        set(header, statusMissing_ ? L"原请求查无记录 · 请处理" : L"原请求待确认 · 正在查询");
+                        if (statusMissing_ && !wasMissing) {
+                            projects_.update(L"原请求查无记录，请在 Studio 主窗口选择「放弃等待」或「重发原请求」");
+                            log(L"Agent 查无原请求 " + wide(id) + L"。可选择「放弃等待」或「重发原请求」。");
+                        }
+                        if (dismiss && !error.empty()) log(L"无法核对原请求，已保留等待  " + wide(error));
+                    }
                     updateActions();
                 }
             });
@@ -1095,8 +1147,9 @@ private:
                 break;
             case releaseIsolation: reviewIsolation(); break;
             case retryOriginal:
-                if (statusMissing_ && !pending_.null()) beginSubmission(pending_, false);
-                break;
+                resolveMissingSubmission(true); break;
+            case dismissOriginal:
+                resolveMissingSubmission(false); break;
             case stop: cancelActive(); break;
             }
         }
@@ -1119,7 +1172,7 @@ private:
     std::wstring log_;
     unsigned revision_ = 0;
     bool picking_ = false, highlighting_ = false, statusPending_ = false, submitting_ = false;
-    bool pendingBlocked_ = false, statusMissing_ = false;
+    bool pendingBlocked_ = false, statusMissing_ = false, dismissRequested_ = false;
     ULONGLONG showUntil_ = 0, nextStatus_ = 0;
     Border outline_;
     ProjectView projects_;
